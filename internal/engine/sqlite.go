@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -46,25 +47,44 @@ func OpenSQLite(ctx context.Context, path string, initial []Actor) (*SQLiteStore
 		if err := t.tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 			return err
 		}
-		if version == 1 {
+		if version == 2 {
 			return nil
 		}
-		if version != 0 {
+		if version != 0 && version != 1 {
 			return fmt.Errorf("unsupported database schema: %d", version)
 		}
-		const schema = `
+		if version == 0 {
+			const schema = `
 CREATE TABLE actors (actor_id TEXT PRIMARY KEY, version TEXT NOT NULL, stats_json BLOB NOT NULL CHECK(json_valid(stats_json)));
 CREATE TABLE action_results (request_id TEXT PRIMARY KEY, fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32), result_json BLOB NOT NULL CHECK(json_valid(result_json)));
 CREATE TABLE mutations (request_id TEXT NOT NULL REFERENCES action_results(request_id), ordinal INTEGER NOT NULL, operation BLOB NOT NULL, PRIMARY KEY(request_id,ordinal));
 CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL REFERENCES action_results(request_id), ordinal INTEGER NOT NULL, type TEXT NOT NULL, payload_json BLOB NOT NULL CHECK(json_valid(payload_json)), UNIQUE(request_id,ordinal));
 PRAGMA user_version=1;`
-		if _, err := t.tx.ExecContext(ctx, schema); err != nil {
-			return err
-		}
-		for _, a := range initial {
-			if err := tx.putActor(a); err != nil {
+			if _, err := t.tx.ExecContext(ctx, schema); err != nil {
 				return err
 			}
+			for _, a := range initial {
+				if err := tx.putActor(a); err != nil {
+					return err
+				}
+			}
+		}
+		// Existing v1 events become pending without changing their IDs or data.
+		const migration = `
+ALTER TABLE outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN lease_token TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbox ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN delivered_at INTEGER;
+ALTER TABLE outbox ADD COLUMN last_error TEXT NOT NULL DEFAULT '';
+CREATE INDEX outbox_pending ON outbox(delivered_at,next_attempt_at,lease_until,id);
+CREATE TABLE outbox_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1),publisher_id TEXT NOT NULL UNIQUE);
+PRAGMA user_version=2;`
+		if _, err := t.tx.ExecContext(ctx, migration); err != nil {
+			return err
+		}
+		if _, err := t.tx.ExecContext(ctx, "INSERT INTO outbox_metadata(singleton,publisher_id) VALUES(1,?)", rand.Text()); err != nil {
+			return err
 		}
 		return nil
 	})
