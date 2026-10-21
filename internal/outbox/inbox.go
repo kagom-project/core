@@ -1,7 +1,6 @@
 package outbox
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -50,6 +49,11 @@ func (s *Inbox) Send(ctx context.Context, d engine.Delivery) error {
 	if d.EventID == "" || d.RequestID == "" || d.Type == "" || !json.Valid(d.Payload) {
 		return errors.New("invalid delivery envelope")
 	}
+	canonical, err := canonicalPayload(d.Payload)
+	if err != nil {
+		return err
+	}
+	d.Payload = canonical
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -70,7 +74,11 @@ func (s *Inbox) Send(ctx context.Context, d engine.Delivery) error {
 		if err := tx.QueryRowContext(ctx, "SELECT request_id,ordinal,type,payload_json FROM inbox_events WHERE event_id=?", d.EventID).Scan(&request, &ordinal, &eventType, &payload); err != nil {
 			return err
 		}
-		if request != d.RequestID || ordinal != d.Ordinal || eventType != d.Type || !bytes.Equal(payload, d.Payload) {
+		stored, err := canonicalPayload(payload)
+		if err != nil {
+			return err
+		}
+		if request != d.RequestID || ordinal != d.Ordinal || eventType != d.Type || string(stored) != string(d.Payload) {
 			return ErrEventCollision
 		}
 	} else {

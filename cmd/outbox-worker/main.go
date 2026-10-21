@@ -19,28 +19,35 @@ import (
 func main() {
 	db := flag.String("db", "", "Core SQLite file")
 	inbox := flag.String("inbox", "", "separate local receiver SQLite file")
+	endpoint := flag.String("endpoint", "", "loopback HTTP delivery URL; exclusive with --inbox")
+	tokenFile := flag.String("token-file", "", "HTTP Bearer token file")
 	once := flag.Bool("once", false, "process at most one due event, then exit")
 	flag.Parse()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if err := run(ctx, *db, *inbox, *once); err != nil {
+	if err := run(ctx, *db, *inbox, *endpoint, *tokenFile, *once); err != nil {
 		log.Print(err)
 		os.Exit(1)
 	}
 }
-func run(ctx context.Context, dbPath, inboxPath string, once bool) error {
-	if dbPath == "" || inboxPath == "" {
-		return errors.New("--db and --inbox required")
+func run(ctx context.Context, dbPath, inboxPath, endpoint, tokenFile string, once bool) error {
+	if dbPath == "" || (inboxPath == "") == (endpoint == "") {
+		return errors.New("--db and exactly one of --inbox or --endpoint required")
 	}
-	producer, _ := filepath.Abs(dbPath)
-	receiver, _ := filepath.Abs(inboxPath)
-	if producer == receiver {
-		return errors.New("producer and receiver databases must differ")
+	if endpoint == "" && tokenFile != "" {
+		return errors.New("--token-file requires --endpoint")
 	}
-	producerInfo, producerErr := os.Stat(producer)
-	receiverInfo, receiverErr := os.Stat(receiver)
-	if producerErr == nil && receiverErr == nil && os.SameFile(producerInfo, receiverInfo) {
-		return errors.New("producer and receiver databases must differ")
+	if inboxPath != "" {
+		producer, _ := filepath.Abs(dbPath)
+		receiver, _ := filepath.Abs(inboxPath)
+		if producer == receiver {
+			return errors.New("producer and receiver databases must differ")
+		}
+		producerInfo, producerErr := os.Stat(producer)
+		receiverInfo, receiverErr := os.Stat(receiver)
+		if producerErr == nil && receiverErr == nil && os.SameFile(producerInfo, receiverInfo) {
+			return errors.New("producer and receiver databases must differ")
+		}
 	}
 	// A worker may migrate an existing producer database but never seeds a game.
 	if _, err := os.Stat(dbPath); err != nil {
@@ -51,11 +58,27 @@ func run(ctx context.Context, dbPath, inboxPath string, once bool) error {
 		return err
 	}
 	defer store.Close()
-	sink, err := outbox.OpenInbox(ctx, inboxPath)
-	if err != nil {
-		return err
+	var sink outbox.Sink
+	var local *outbox.Inbox
+	if endpoint != "" {
+		token, err := outbox.LoadToken(tokenFile)
+		if err != nil {
+			return err
+		}
+		httpSink, err := outbox.NewHTTPSink(endpoint, token)
+		if err != nil {
+			return err
+		}
+		defer httpSink.Close()
+		sink = httpSink
+	} else {
+		local, err = outbox.OpenInbox(ctx, inboxPath)
+		if err != nil {
+			return err
+		}
+		defer local.Close()
+		sink = local
 	}
-	defer sink.Close()
 	worker := outbox.NewWorker(store, sink)
 	for {
 		result, err := worker.Step(ctx)
@@ -70,11 +93,15 @@ func run(ctx context.Context, dbPath, inboxPath string, once bool) error {
 			if err != nil {
 				return err
 			}
-			received, err := sink.Counts(ctx)
-			if err != nil {
-				return err
+			output := map[string]any{"delivery": result, "outbox": counts}
+			if local != nil {
+				received, err := local.Counts(ctx)
+				if err != nil {
+					return err
+				}
+				output["inbox"] = received
 			}
-			if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"delivery": result, "outbox": counts, "inbox": received}); err != nil {
+			if err := json.NewEncoder(os.Stdout).Encode(output); err != nil {
 				return err
 			}
 		}
