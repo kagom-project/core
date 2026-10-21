@@ -115,12 +115,12 @@ func TestUDSAttackReplayStaleAndInsufficientEN(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e.State()["actor-001"].Stats["en"] != 20 || e.State()["actor-002"].Stats["hp"] != 60 {
-		t.Fatal(e.State())
+	if readState(t, e)["actor-001"].Stats["en"] != 20 || readState(t, e)["actor-002"].Stats["hp"] != 60 {
+		t.Fatal(readState(t, e))
 	}
 	t.Log("fixed attack: EN30 -> 20, HP100 -> 60; Describe and Health passed over UDS")
 	second, err := e.Execute(context.Background(), r)
-	if err != nil || !reflect.DeepEqual(first, second) || e.EventCount() != 1 {
+	if err != nil || !reflect.DeepEqual(first, second) || readCounts(t, e).Outbox != 1 {
 		t.Fatal("replay", second, err)
 	}
 	if _, err := e.Execute(context.Background(), request("stale", 1, 1)); !errors.Is(err, engine.ErrConflict) {
@@ -129,9 +129,9 @@ func TestUDSAttackReplayStaleAndInsufficientEN(t *testing.T) {
 	initial := engine.InitialActors()
 	initial[0].Stats["en"] = 5
 	low := engine.New(m.Client, initial)
-	before := low.State()
+	before := readState(t, low)
 	rejected, err := low.Execute(context.Background(), request("low", 1, 1))
-	if err != nil || rejected.Rejection != "INSUFFICIENT_EN" || !reflect.DeepEqual(before, low.State()) || low.EventCount() != 0 {
+	if err != nil || rejected.Rejection != "INSUFFICIENT_EN" || !reflect.DeepEqual(before, readState(t, low)) || readCounts(t, low).Outbox != 0 {
 		t.Fatal(rejected, err)
 	}
 }
@@ -139,7 +139,7 @@ func TestUDSAttackReplayStaleAndInsufficientEN(t *testing.T) {
 func TestCrashDuringRPCAndExplicitRecovery(t *testing.T) {
 	m := start(t, "crash")
 	e := engine.New(m.Client, engine.InitialActors())
-	before := e.State()
+	before := readState(t, e)
 	_, err := e.Execute(context.Background(), request("crash", 1, 1))
 	if status.Code(err) != codes.Unavailable {
 		t.Fatal(err)
@@ -149,7 +149,7 @@ func TestCrashDuringRPCAndExplicitRecovery(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("exit not observed")
 	}
-	if !reflect.DeepEqual(before, e.State()) || e.EventCount() != 0 {
+	if !reflect.DeepEqual(before, readState(t, e)) || readCounts(t, e).Outbox != 0 {
 		t.Fatal("partial commit")
 	}
 	healthy := start(t, "v1")
@@ -163,13 +163,13 @@ func TestCrashDuringRPCAndExplicitRecovery(t *testing.T) {
 func TestDeadlineAndKilledProcess(t *testing.T) {
 	slow := start(t, "delay")
 	e := engine.New(slow.Client, engine.InitialActors())
-	before := e.State()
+	before := readState(t, e)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	if _, err := e.Execute(ctx, request("deadline", 1, 1)); status.Code(err) != codes.DeadlineExceeded {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(before, e.State()) || e.EventCount() != 0 {
+	if !reflect.DeepEqual(before, readState(t, e)) || readCounts(t, e).Outbox != 0 {
 		t.Fatal("deadline mutated state")
 	}
 	healthy := start(t, "v1")
@@ -181,7 +181,7 @@ func TestDeadlineAndKilledProcess(t *testing.T) {
 	if _, err := e.Execute(context.Background(), request("killed", 1, 1)); status.Code(err) != codes.Unavailable {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(before, e.State()) {
+	if !reflect.DeepEqual(before, readState(t, e)) {
 		t.Fatal("killed process mutated state")
 	}
 }
@@ -274,4 +274,21 @@ func TestZIPBinaryReplacementWithoutRebuildingCore(t *testing.T) {
 		t.Fatal("Core changed")
 	}
 	t.Logf("unchanged Core SHA256: %x", coreHash)
+}
+
+func readState(t *testing.T, e *engine.Engine) map[string]engine.Actor {
+	t.Helper()
+	state, err := e.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+func readCounts(t *testing.T, e *engine.Engine) engine.Counts {
+	t.Helper()
+	counts, err := e.Counts(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return counts
 }

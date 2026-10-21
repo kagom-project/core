@@ -50,8 +50,8 @@ func TestCommitReplayAndInputBinding(t *testing.T) {
 	if err != nil || replay.Versions["actor-001"] != 2 || replay.Events[0].Type != "combat.attack" {
 		t.Fatalf("replay changed: %+v %v", replay, err)
 	}
-	state := e.State()
-	if state["actor-001"].Stats["en"] != 20 || state["actor-002"].Stats["hp"] != 60 || e.EventCount() != 1 || calls != 1 {
+	state := readState(t, e)
+	if state["actor-001"].Stats["en"] != 20 || state["actor-002"].Stats["hp"] != 60 || readCounts(t, e).Outbox != 1 || calls != 1 {
 		t.Fatal(state, calls)
 	}
 	changed := request("one")
@@ -88,8 +88,8 @@ func TestConcurrentDuplicateCommitsOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if e.State()["actor-001"].Stats["en"] != 20 || e.EventCount() != 1 {
-		t.Fatal(e.State())
+	if readState(t, e)["actor-001"].Stats["en"] != 20 || readCounts(t, e).Outbox != 1 {
+		t.Fatal(readState(t, e))
 	}
 }
 
@@ -106,17 +106,23 @@ func TestReadOnlyDependencyConflict(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { _, err := e.Execute(context.Background(), request("conflict")); done <- err }()
 	<-entered
-	e.mu.Lock()
-	target := e.actors["actor-002"]
-	target.Version++
-	target.Stats["hp"] = 99
-	e.actors[target.ID] = target
-	e.mu.Unlock()
+	if err := e.store.transact(context.Background(), func(tx stateTx) error {
+		actors, err := tx.actors()
+		if err != nil {
+			return err
+		}
+		target := actors["actor-002"]
+		target.Version++
+		target.Stats["hp"] = 99
+		return tx.putActor(target)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	close(release)
 	if err := <-done; !errors.Is(err, ErrConflict) {
 		t.Fatal(err)
 	}
-	if e.State()["actor-001"].Stats["en"] != 30 || e.EventCount() != 0 || len(e.history) != 0 {
+	if readState(t, e)["actor-001"].Stats["en"] != 30 || readCounts(t, e).Outbox != 0 || readCounts(t, e).Results != 0 {
 		t.Fatal("partial commit")
 	}
 }
@@ -147,11 +153,11 @@ func TestInvalidPlansAreAtomic(t *testing.T) {
 				change(r)
 				return r, nil
 			}), InitialActors())
-			before := e.State()
+			before := readState(t, e)
 			if _, err := e.Execute(context.Background(), request("invalid")); !errors.Is(err, ErrPlan) {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(before, e.State()) || e.EventCount() != 0 || len(e.history) != 0 {
+			if !reflect.DeepEqual(before, readState(t, e)) || readCounts(t, e).Outbox != 0 || readCounts(t, e).Results != 0 {
 				t.Fatal("partial commit")
 			}
 		})
@@ -182,7 +188,7 @@ func TestTechnicalErrorCanRetryAndLateSuccessCannotCommit(t *testing.T) {
 	if _, err := e.Execute(ctx, request("late")); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
 	}
-	if e.State()["actor-001"].Stats["en"] != 30 || e.EventCount() != 0 {
+	if readState(t, e)["actor-001"].Stats["en"] != 30 || readCounts(t, e).Outbox != 0 {
 		t.Fatal("late commit")
 	}
 }
@@ -208,7 +214,24 @@ func TestAuthorizationAndRejectionReplay(t *testing.T) {
 			t.Fatal(result, err)
 		}
 	}
-	if calls != 1 || e.EventCount() != 0 || e.State()["actor-001"].Version != 1 {
+	if calls != 1 || readCounts(t, e).Outbox != 0 || readState(t, e)["actor-001"].Version != 1 {
 		t.Fatal("rejection mutated")
 	}
+}
+
+func readState(t *testing.T, e *Engine) map[string]Actor {
+	t.Helper()
+	state, err := e.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+func readCounts(t *testing.T, e *Engine) Counts {
+	t.Helper()
+	counts, err := e.Counts(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return counts
 }
