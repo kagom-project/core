@@ -2,11 +2,17 @@ package addonmanager
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"game-platform-poc/core/internal/execution"
+	"game-platform-poc/protocol/combatconfig"
+	"game-platform-poc/protocol/registration"
+	"game-platform-poc/protocol/runtimeauth"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,17 +39,26 @@ type Manifest struct {
 }
 
 type Manager struct {
-	Client      pb.AddonRuntimeClient
-	Description *pb.DescribeResponse
-	Manifest    Manifest
-	cmd         *exec.Cmd
-	conn        *grpc.ClientConn
-	dir         string
-	done        chan struct{}
-	waitErr     error // published by closing done
+	Client        pb.AddonRuntimeClient
+	Description   *pb.DescribeResponse
+	Manifest      Manifest
+	cmd           *exec.Cmd
+	conn          *grpc.ClientConn
+	dir           string
+	done          chan struct{}
+	waitErr       error // published by closing done
+	hub           *execution.Hub
+	queryServer   *grpc.Server
+	queryListener net.Listener
 }
 
 func Start(ctx context.Context, manifestPath string) (_ *Manager, err error) {
+	return StartWithPolicy(ctx, manifestPath, execution.Policy{})
+}
+
+// StartWithPolicy separates host permission from Manifest requests. The policy
+// is fixed for this development process, not a persisted Owner Grant API.
+func StartWithPolicy(ctx context.Context, manifestPath string, policy execution.Policy) (_ *Manager, err error) {
 	data, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return nil, err
@@ -52,10 +67,17 @@ func Start(ctx context.Context, manifestPath string) (_ *Manager, err error) {
 	if err = json.Unmarshal(data, &manifest); err != nil {
 		return nil, err
 	}
-	if manifest.AddonID != "combat" || manifest.Version == "" || manifest.ProtocolVersion != "1" || manifest.OS != runtime.GOOS || manifest.Arch != runtime.GOARCH {
+	if manifest.AddonID != "combat" || manifest.Version == "" || (manifest.ProtocolVersion != "1" && manifest.ProtocolVersion != registration.RuntimeVersion) || manifest.OS != runtime.GOOS || manifest.Arch != runtime.GOARCH {
 		return nil, errors.New("incompatible manifest identity/protocol/OS/arch")
 	}
-	if !reflect.DeepEqual(manifest.Actions, []string{"combat.attack"}) || !reflect.DeepEqual(manifest.Capabilities, []string{"stat.adjust:en", "stat.adjust:hp"}) {
+	legacyCapabilities := reflect.DeepEqual(manifest.Capabilities, []string{"stat.adjust:en", "stat.adjust:hp"})
+	configuredCapabilities := reflect.DeepEqual(manifest.Capabilities, []string{"stats.read", "stats.adjust"})
+	if manifest.ProtocolVersion == registration.RuntimeVersion {
+		if combatconfig.Decode(data, &manifest) != nil || combatconfig.Require(data, "addonId", "version", "protocolVersion", "os", "arch", "executable", "sha256", "actions", "capabilities") != nil || !configuredCapabilities {
+			return nil, errors.New("invalid typed manifest")
+		}
+	}
+	if !reflect.DeepEqual(manifest.Actions, []string{"combat.attack"}) || !(legacyCapabilities || configuredCapabilities) {
 		return nil, errors.New("unsupported action/capabilities")
 	}
 	if filepath.Base(manifest.Executable) != manifest.Executable || manifest.Executable == "." || manifest.Executable == "" {
@@ -85,16 +107,71 @@ func Start(ctx context.Context, manifestPath string) (_ *Manager, err error) {
 	}()
 	socket := filepath.Join(dir, "addon.sock")
 	m.cmd = exec.Command(executable, "--socket", socket)
+	var pipeRead, pipeWrite *os.File
+	var bootstrap runtimeauth.Bootstrap
+	if manifest.ProtocolVersion == registration.RuntimeVersion {
+		bootstrap = runtimeauth.Bootstrap{CoreSocket: filepath.Join(dir, "core.sock"), CoreToAddon: rand.Text() + rand.Text(), AddonToCore: rand.Text() + rand.Text(), Instance: rand.Text() + rand.Text()}
+		m.hub = execution.NewHub(bootstrap.AddonToCore, nil, policy)
+		m.queryListener, err = net.Listen("unix", bootstrap.CoreSocket)
+		if err != nil {
+			return nil, err
+		}
+		if err = os.Chmod(bootstrap.CoreSocket, 0600); err != nil {
+			return nil, err
+		}
+		m.queryServer = grpc.NewServer(grpc.MaxRecvMsgSize(64*1024), grpc.MaxSendMsgSize(64*1024))
+		pb.RegisterCoreQueryServer(m.queryServer, m.hub)
+		go func() { _ = m.queryServer.Serve(m.queryListener) }()
+		pipeRead, pipeWrite, err = os.Pipe()
+		if err != nil {
+			return nil, err
+		}
+		defer pipeRead.Close()
+		defer pipeWrite.Close()
+		m.cmd = exec.Command(executable, "--socket", socket, "--bootstrap-fd", "3")
+		m.cmd.ExtraFiles = []*os.File{pipeRead}
+	}
 	// No game DB credentials or host environment are passed to the trusted addon.
 	m.cmd.Env = []string{"PATH=/usr/bin:/bin"}
 	m.cmd.Stdout = os.Stderr
 	m.cmd.Stderr = os.Stderr
-	if err = m.cmd.Start(); err != nil {
+	configureChildLifecycle(m.cmd)
+	started := make(chan error, 1)
+	cmd := m.cmd
+	go func() {
+		// Pdeathsig follows the creating OS thread, so keep that thread alive
+		// for the entire child lifetime instead of starting on a transient one.
+		if runtime.GOOS == "linux" {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+		}
+		startErr := cmd.Start()
+		started <- startErr
+		if startErr != nil {
+			return
+		}
+		m.waitErr = cmd.Wait()
+		if m.hub != nil {
+			m.hub.Stop()
+		}
+		close(m.done)
+	}()
+	if err = <-started; err != nil {
 		m.cmd = nil
 		return nil, err
 	}
-	go func() { m.waitErr = m.cmd.Wait(); close(m.done) }()
-	m.conn, err = grpc.NewClient("unix://"+socket, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64*1024), grpc.MaxCallSendMsgSize(64*1024)))
+	if pipeWrite != nil {
+		_ = pipeRead.Close()
+		if err = json.NewEncoder(pipeWrite).Encode(bootstrap); err != nil {
+			return nil, errors.New("runtime bootstrap failed")
+		}
+		_ = pipeWrite.Close()
+	}
+	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64*1024), grpc.MaxCallSendMsgSize(64*1024))}
+	if m.hub != nil {
+		opts = append(opts, grpc.WithUnaryInterceptor(runtimeauth.Client(bootstrap.CoreToAddon)))
+	}
+	m.conn, err = grpc.NewClient("unix://"+socket, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +195,7 @@ func Start(ctx context.Context, manifestPath string) (_ *Manager, err error) {
 		case <-ticker.C:
 		}
 	}
-	m.Description, err = m.Client.Describe(readyCtx, &pb.DescribeRequest{ProtocolVersion: "1"})
+	m.Description, err = m.Client.Describe(readyCtx, &pb.DescribeRequest{ProtocolVersion: manifest.ProtocolVersion})
 	if err != nil {
 		return nil, err
 	}
@@ -126,10 +203,35 @@ func Start(ctx context.Context, manifestPath string) (_ *Manager, err error) {
 	if d.AddonId != manifest.AddonID || d.AddonVersion != manifest.Version || d.ProtocolVersion != manifest.ProtocolVersion || !reflect.DeepEqual(d.ActionIds, manifest.Actions) {
 		return nil, errors.New("Describe does not match manifest")
 	}
+	if m.hub != nil {
+		if !reflect.DeepEqual(d.RequestedCapabilities, manifest.Capabilities) {
+			return nil, errors.New("Describe requested capabilities mismatch")
+		}
+		actions, err := registration.Compile(manifest.AddonID, manifest.Actions, manifest.Capabilities, d.Actions)
+		if err != nil {
+			return nil, err
+		}
+		if err = m.hub.Register(actions); err != nil {
+			return nil, err
+		}
+	}
 	return m, nil
 }
 
+func (m *Manager) OpenExecution(ctx context.Context, spec execution.Spec) (*execution.Attempt, error) {
+	if m.hub == nil {
+		return nil, execution.ErrUnavailable
+	}
+	return m.hub.Open(ctx, spec)
+}
+func (m *Manager) ExecuteAction(ctx context.Context, r *pb.ExecuteActionRequest, opts ...grpc.CallOption) (*pb.ExecuteActionResponse, error) {
+	return m.Client.ExecuteAction(ctx, r, opts...)
+}
+
 func (m *Manager) Kill() error {
+	if m.hub != nil {
+		m.hub.Stop()
+	}
 	if m.cmd == nil || m.cmd.Process == nil {
 		return nil
 	}
@@ -139,6 +241,15 @@ func (m *Manager) Kill() error {
 func (m *Manager) Exited() <-chan struct{} { return m.done }
 
 func (m *Manager) Close() {
+	if m.hub != nil {
+		m.hub.Stop()
+	}
+	if m.queryServer != nil {
+		m.queryServer.Stop()
+	}
+	if m.queryListener != nil {
+		_ = m.queryListener.Close()
+	}
 	if m.conn != nil {
 		_ = m.conn.Close()
 	}

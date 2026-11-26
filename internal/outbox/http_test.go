@@ -254,6 +254,10 @@ func TestHTTPTimeoutAndFailureRetry(t *testing.T) {
 	if err != nil || result.State != "retry" {
 		t.Fatal(result, err)
 	}
+	// Only the first attempt intentionally has a tiny network deadline. The
+	// successful retry includes SQLite fsync and must not be a 50ms benchmark
+	// when race instrumentation and Windows bind mounts are in use.
+	worker.Lease = 10 * time.Second
 	now = now.Add(time.Second)
 	result, err = worker.Step(ctx)
 	if err != nil || result.State != "delivered" || result.Attempt != 2 {

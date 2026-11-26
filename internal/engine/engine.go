@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"game-platform-poc/core/internal/execution"
 	"math"
 	"time"
 
@@ -36,6 +37,7 @@ type Actor struct {
 type Request struct {
 	RequestID, Principal, ActorID, TargetID string
 	ExpectedVersions                        map[string]uint64
+	ExpectedRevision                        string `json:",omitempty"`
 }
 type Result struct {
 	RequestID, Outcome, Rejection string
@@ -47,14 +49,51 @@ type record struct {
 	result      Result
 }
 type Engine struct {
-	store   Store
-	runtime Runtime
+	store      Store
+	runtime    Runtime
+	definition *Definition
 }
 
 func New(client Runtime, initial []Actor) *Engine {
 	return NewWithStore(client, newMemoryStore(initial))
 }
-func NewWithStore(client Runtime, store Store) *Engine { return &Engine{runtime: client, store: store} }
+func NewWithStore(client Runtime, store Store) *Engine {
+	e := &Engine{runtime: client, store: store}
+	if s, ok := store.(*SQLiteStore); ok && s.definition != nil {
+		d := cloneDefinition(*s.definition)
+		e.definition = &d
+	}
+	return e
+}
+
+// Replay only retrieves a committed result; it never invokes an addon or creates
+// a new action. Used for explicit recovery of requests from an older web run.
+func (e *Engine) Replay(ctx context.Context, r Request) (Result, error) {
+	if r.Principal == "" || r.Principal != r.ActorID {
+		return Result{}, ErrUnauthorized
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return Result{}, err
+	}
+	fingerprint := sha256.Sum256(raw)
+	var result Result
+	err = e.store.transact(ctx, func(tx stateTx) error {
+		cached, err := tx.lookup(r.RequestID)
+		if err != nil {
+			return err
+		}
+		if cached == nil {
+			return ErrConflict
+		}
+		if cached.fingerprint != fingerprint {
+			return ErrRequestReuse
+		}
+		result = copyResult(cached.result)
+		return nil
+	})
+	return result, err
+}
 func InitialActors() []Actor {
 	return []Actor{{"actor-001", 1, map[string]int64{"en": 30}}, {"actor-002", 1, map[string]int64{"hp": 100}}}
 }
@@ -89,6 +128,9 @@ func (e *Engine) Counts(ctx context.Context) (Counts, error) {
 }
 
 func (e *Engine) Execute(ctx context.Context, r Request) (Result, error) {
+	var evaluated *Definition
+	var energyStat, healthStat, revision string
+	var rules []byte
 	if r.Principal == "" || r.Principal != r.ActorID {
 		return Result{}, ErrUnauthorized
 	}
@@ -117,9 +159,22 @@ func (e *Engine) Execute(ctx context.Context, r Request) (Result, error) {
 			}
 			return nil
 		}
+		evaluated, err = e.currentDefinition(tx)
+		if err != nil {
+			return err
+		}
+		energyStat, healthStat, revision, rules = attackSettings(evaluated)
+		if r.ExpectedRevision != "" && r.ExpectedRevision != revision {
+			return ErrConflict
+		}
 		actors, err := tx.actors()
 		if err != nil {
 			return err
+		}
+		if evaluated != nil {
+			if err := validateActorBindings(tx, *evaluated, r.ActorID, r.TargetID); err != nil {
+				return err
+			}
 		}
 		for _, id := range []string{r.ActorID, r.TargetID} {
 			a, ok := actors[id]
@@ -132,9 +187,9 @@ func (e *Engine) Execute(ctx context.Context, r Request) (Result, error) {
 			}
 			snap := &pb.ActorSnapshot{ActorId: id, Version: a.Version}
 			// Expose only stats required by this action.
-			stat := "hp"
+			stat := healthStat
 			if id == r.ActorID {
-				stat = "en"
+				stat = energyStat
 			}
 			value, ok := a.Stats[stat]
 			if !ok {
@@ -154,121 +209,209 @@ func (e *Engine) Execute(ctx context.Context, r Request) (Result, error) {
 	parameters, _ := json.Marshal(map[string]string{"targetId": r.TargetID})
 	rpcCtx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	response, err := e.runtime.ExecuteAction(rpcCtx, &pb.ExecuteActionRequest{RequestId: r.RequestID, ActionId: "combat.attack", ActorId: r.ActorID, ParametersJson: parameters, Actors: snapshots, GameDefinitionVersion: "poc-1", RulesJson: []byte(`{}`)})
+	rpcRequest := &pb.ExecuteActionRequest{RequestId: r.RequestID, ActionId: "combat.attack", ActorId: r.ActorID, ParametersJson: parameters, Actors: snapshots, GameDefinitionVersion: revision, RulesJson: rules}
+	var attempt *execution.Attempt
+	if runtime, ok := e.runtime.(execution.Runtime); ok {
+		parameters, _ = json.Marshal(map[string]string{"targetActorId": r.TargetID})
+		rpcRequest.ParametersJson = parameters
+		attempt, err = runtime.OpenExecution(rpcCtx, execution.Spec{Request: rpcRequest, ConfigID: "combat.attackRules", Initial: snapshots, Stats: map[string]string{"costStat": energyStat, "damageStat": healthStat}, Read: func(readCtx context.Context, id string, stats []string) (*pb.ActorSnapshot, error) {
+			var snapshot *pb.ActorSnapshot
+			err := e.store.transact(readCtx, func(tx stateTx) error {
+				active, err := e.currentDefinition(tx)
+				if err != nil {
+					return err
+				}
+				_, _, currentRevision, _ := attackSettings(active)
+				if currentRevision != revision {
+					return execution.ErrConflict
+				}
+				actors, err := tx.actors()
+				if err != nil {
+					return err
+				}
+				a, exists := actors[id]
+				if !exists {
+					return nil
+				}
+				snapshot = &pb.ActorSnapshot{ActorId: id, Version: a.Version}
+				for _, stat := range stats {
+					value, exists := a.Stats[stat]
+					if !exists {
+						return ErrInvalid
+					}
+					snapshot.Stats = append(snapshot.Stats, &pb.StatValue{StatId: stat, Value: value})
+				}
+				return nil
+			})
+			return snapshot, err
+		}})
+		if err != nil {
+			return Result{}, executionError(err)
+		}
+		defer attempt.Close()
+		rpcRequest = attempt.Request()
+	}
+	response, err := e.runtime.ExecuteAction(rpcCtx, rpcRequest)
+	if attempt != nil {
+		if err := attempt.CloseReads(); err != nil {
+			return Result{}, executionError(err)
+		}
+	}
 	if err != nil {
 		return Result{}, err
 	}
 	var result Result
-	err = e.store.transact(rpcCtx, func(tx stateTx) error {
-		// A concurrent duplicate may have committed while this RPC was in flight.
-		cached, err := tx.lookup(r.RequestID)
-		if err != nil {
-			return err
-		}
-		if cached != nil {
-			if cached.fingerprint != fingerprint {
-				return ErrRequestReuse
+	commit := func(dependencies map[string]uint64) error {
+		return e.store.transact(rpcCtx, func(tx stateTx) error {
+			// A concurrent duplicate may have committed while this RPC was in flight.
+			cached, err := tx.lookup(r.RequestID)
+			if err != nil {
+				return err
 			}
-			result = copyResult(cached.result)
-			return nil
-		}
-		if err := rpcCtx.Err(); err != nil {
-			return err
-		}
-		actors, err := tx.actors()
-		if err != nil {
-			return err
-		}
-		// Compare every read dependency, even actors absent from returned mutations.
-		for _, snap := range snapshots {
-			if actors[snap.ActorId].Version != snap.Version {
+			if cached != nil {
+				if cached.fingerprint != fingerprint {
+					return ErrRequestReuse
+				}
+				result = copyResult(cached.result)
+				return nil
+			}
+			if err := rpcCtx.Err(); err != nil {
+				return err
+			}
+			active, err := e.currentDefinition(tx)
+			if err != nil {
+				return err
+			}
+			_, _, currentRevision, _ := attackSettings(active)
+			if currentRevision != revision {
 				return ErrConflict
 			}
-		}
-		if response == nil {
-			return ErrPlan
-		}
-		result = Result{RequestID: r.RequestID, Versions: map[string]uint64{}}
-		next := map[string]Actor{}
-		var mutations []*pb.Mutation
-		switch response.Result.(type) {
-		case *pb.ExecuteActionResponse_Rejected:
-			rejection := response.GetRejected()
-			if rejection == nil || (rejection.ReasonCode != "INSUFFICIENT_EN" && rejection.ReasonCode != "TARGET_DEFEATED") {
+			actors, err := tx.actors()
+			if err != nil {
+				return err
+			}
+			// Compare every read dependency, even actors absent from returned mutations.
+			for _, snap := range snapshots {
+				if actors[snap.ActorId].Version != snap.Version {
+					return ErrConflict
+				}
+			}
+			for id, version := range dependencies {
+				a, exists := actors[id]
+				if (version == 0 && exists) || (version != 0 && (!exists || a.Version != version)) {
+					return ErrConflict
+				}
+			}
+			if response == nil {
 				return ErrPlan
 			}
-			result.Rejection = rejection.ReasonCode
-		case *pb.ExecuteActionResponse_Plan:
-			plan := response.GetPlan()
-			if plan == nil || plan.Outcome != "hit" || len(plan.Mutations) == 0 || len(plan.Mutations) > 2 || len(plan.Events) > 1 {
-				return ErrPlan
+			result = Result{RequestID: r.RequestID, Versions: map[string]uint64{}}
+			next := map[string]Actor{}
+			var mutations []*pb.Mutation
+			switch response.Result.(type) {
+			case *pb.ExecuteActionResponse_Rejected:
+				rejection := response.GetRejected()
+				if rejection == nil || (rejection.ReasonCode != "INSUFFICIENT_EN" && rejection.ReasonCode != "TARGET_DEFEATED" && !(attempt != nil && rejection.ReasonCode == "TARGET_UNAVAILABLE")) {
+					return ErrPlan
+				}
+				result.Rejection = rejection.ReasonCode
+			case *pb.ExecuteActionResponse_Plan:
+				plan := response.GetPlan()
+				if plan == nil || plan.Outcome != "hit" || len(plan.Mutations) == 0 || len(plan.Mutations) > 2 || len(plan.Events) > 1 {
+					return ErrPlan
+				}
+				seen := map[string]bool{}
+				for _, mutation := range plan.Mutations {
+					adjustment := mutation.GetAdjustStat()
+					if adjustment == nil {
+						return ErrPlan
+					}
+					a := adjustment
+					if attempt != nil && !attempt.CanMutate(a.ActorId, a.StatId) {
+						return ErrPlan
+					}
+					// Core owns the allowlist; a manifest cannot grant arbitrary writes.
+					if !(a.ActorId == r.ActorID && a.StatId == energyStat || a.ActorId == r.TargetID && a.StatId == healthStat) || a.Delta >= 0 || (evaluated == nil && a.Delta < -100) {
+						return ErrPlan
+					}
+					key := a.ActorId + ":" + a.StatId
+					if seen[key] {
+						return ErrPlan
+					}
+					seen[key] = true
+					actor, ok := next[a.ActorId]
+					if !ok {
+						actor = copyActor(actors[a.ActorId])
+					}
+					current, ok := actor.Stats[a.StatId]
+					minValue, maxValue := int64(0), int64(1000000)
+					if evaluated != nil {
+						stat := evaluated.Health
+						if a.ActorId == r.ActorID {
+							stat = evaluated.Energy
+						}
+						minValue, maxValue = int64(stat.Min), int64(stat.Max)
+					}
+					// Values are non-negative in this development Combat profile and
+					// deltas are strictly negative, so the addition cannot overflow.
+					if !ok || current < minValue || current > maxValue || current+a.Delta < minValue || actor.Version == math.MaxUint64 {
+						return ErrPlan
+					}
+					actor.Stats[a.StatId] = current + a.Delta
+					next[a.ActorId] = actor
+				}
+				for _, event := range plan.Events {
+					if event == nil || event.Type != "combat.attack" || len(event.PayloadJson) > 4096 || !json.Valid(event.PayloadJson) {
+						return ErrPlan
+					}
+					result.Events = append(result.Events, proto.Clone(event).(*pb.EventIntent))
+				}
+				result.Outcome = plan.Outcome
+				mutations = plan.Mutations
+			default:
+				return fmt.Errorf("%w: missing result", ErrPlan)
 			}
-			seen := map[string]bool{}
-			for _, mutation := range plan.Mutations {
-				adjustment := mutation.GetAdjustStat()
-				if adjustment == nil {
-					return ErrPlan
+			// All validation finished. The Store commits these writes atomically.
+			for id, a := range next {
+				a.Version++
+				if err := tx.putActor(a); err != nil {
+					return err
 				}
-				a := adjustment
-				// Core owns the allowlist; a manifest cannot grant arbitrary writes.
-				if !(a.ActorId == r.ActorID && a.StatId == "en" || a.ActorId == r.TargetID && a.StatId == "hp") || a.Delta >= 0 || a.Delta < -100 {
-					return ErrPlan
-				}
-				key := a.ActorId + ":" + a.StatId
-				if seen[key] {
-					return ErrPlan
-				}
-				seen[key] = true
-				actor, ok := next[a.ActorId]
-				if !ok {
-					actor = copyActor(actors[a.ActorId])
-				}
-				current, ok := actor.Stats[a.StatId]
-				if !ok || current < 0 || current > 1000000 || current+a.Delta < 0 || actor.Version == math.MaxUint64 {
-					return ErrPlan
-				}
-				actor.Stats[a.StatId] = current + a.Delta
-				next[a.ActorId] = actor
+				actors[id] = a
 			}
-			for _, event := range plan.Events {
-				if event == nil || event.Type != "combat.attack" || len(event.PayloadJson) > 4096 || !json.Valid(event.PayloadJson) {
-					return ErrPlan
-				}
-				result.Events = append(result.Events, proto.Clone(event).(*pb.EventIntent))
+			for _, snap := range snapshots {
+				result.Versions[snap.ActorId] = actors[snap.ActorId].Version
 			}
-			result.Outcome = plan.Outcome
-			mutations = plan.Mutations
-		default:
-			return fmt.Errorf("%w: missing result", ErrPlan)
-		}
-		// All validation finished. The Store commits these writes atomically.
-		for id, a := range next {
-			a.Version++
-			if err := tx.putActor(a); err != nil {
+			if err := tx.putRecord(r.RequestID, record{fingerprint, copyResult(result)}); err != nil {
 				return err
 			}
-			actors[id] = a
-		}
-		for _, snap := range snapshots {
-			result.Versions[snap.ActorId] = actors[snap.ActorId].Version
-		}
-		if err := tx.putRecord(r.RequestID, record{fingerprint, copyResult(result)}); err != nil {
-			return err
-		}
-		for i, mutation := range mutations {
-			if err := tx.appendMutation(r.RequestID, i, mutation); err != nil {
-				return err
+			for i, mutation := range mutations {
+				if err := tx.appendMutation(r.RequestID, i, mutation); err != nil {
+					return err
+				}
 			}
-		}
-		for i, event := range result.Events {
-			if err := tx.appendEvent(r.RequestID, i, event); err != nil {
-				return err
+			for i, event := range result.Events {
+				if err := tx.appendEvent(r.RequestID, i, event); err != nil {
+					return err
+				}
 			}
-		}
-		return nil
-	})
+			return nil
+		})
+	}
+	if attempt != nil {
+		err = attempt.Commit(commit)
+	} else {
+		err = commit(nil)
+	}
 	if err != nil {
-		return Result{}, err
+		return Result{}, executionError(err)
 	}
 	return copyResult(result), nil
+}
+
+func executionError(err error) error {
+	if errors.Is(err, execution.ErrConflict) {
+		return ErrConflict
+	}
+	return err
 }

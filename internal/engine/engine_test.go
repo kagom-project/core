@@ -21,7 +21,7 @@ func (f runtimeFunc) ExecuteAction(ctx context.Context, r *pb.ExecuteActionReque
 	return f(ctx, r)
 }
 func request(id string) Request {
-	return Request{id, "actor-001", "actor-001", "actor-002", map[string]uint64{"actor-001": 1, "actor-002": 1}}
+	return Request{RequestID: id, Principal: "actor-001", ActorID: "actor-001", TargetID: "actor-002", ExpectedVersions: map[string]uint64{"actor-001": 1, "actor-002": 1}}
 }
 func adjustment(actor, stat string, delta int64) *pb.Mutation {
 	return &pb.Mutation{Operation: &pb.Mutation_AdjustStat{AdjustStat: &pb.AdjustStat{ActorId: actor, StatId: stat, Delta: delta}}}

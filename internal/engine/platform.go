@@ -1,0 +1,654 @@
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"math"
+	"sort"
+	"time"
+
+	"game-platform-poc/core/internal/execution"
+	"game-platform-poc/core/internal/identity"
+	"game-platform-poc/protocol/actioninput"
+	"game-platform-poc/protocol/combatconfig"
+	pb "game-platform-poc/protocol/gen/addonv1"
+	"game-platform-poc/protocol/registration"
+)
+
+type ManagedRuntime interface {
+	Runtime
+	execution.Runtime
+}
+type Platform struct {
+	store    *SQLiteStore
+	identity *identity.Store
+	requests *Requests
+	runtime  ManagedRuntime
+	actions  map[string]*registration.Action
+}
+type PublicResult struct {
+	Outcome   string `json:"outcome,omitempty"`
+	Rejection string `json:"rejection,omitempty"`
+}
+type PublicActor struct {
+	ID    string                          `json:"actorId"`
+	Type  string                          `json:"actorType"`
+	Stats map[string]combatconfig.Integer `json:"stats"`
+}
+
+var ErrTargetUnavailable = errors.New("target unavailable")
+
+func NewPlatform(ctx context.Context, store *SQLiteStore, ids *identity.Store, runtime ManagedRuntime, description *pb.DescribeResponse) (*Platform, error) {
+	if store == nil || ids == nil || runtime == nil || description == nil {
+		return nil, ErrInvalid
+	}
+	actions, err := registration.Compile(description.AddonId, description.ActionIds, description.RequestedCapabilities, description.Actions)
+	if err != nil {
+		return nil, err
+	}
+	if err = store.transact(ctx, func(state stateTx) error {
+		d, err := state.(*sqliteTx).activeDefinition()
+		if err != nil {
+			return err
+		}
+		if d.Runtime == nil {
+			return ErrInvalid
+		}
+		return validateRuntimeActions(*d, actions)
+	}); err != nil {
+		return nil, err
+	}
+	requests, err := StartRequests(ctx, store)
+	if err != nil {
+		return nil, err
+	}
+	return &Platform{store: store, identity: ids, requests: requests, runtime: runtime, actions: actions}, nil
+}
+func validateRuntimeActions(d Definition, actions map[string]*registration.Action) error {
+	if d.Runtime == nil {
+		return ErrInvalid
+	}
+	types := map[string]map[string]bool{}
+	for _, t := range d.EffectiveActorModel().ActorTypes {
+		types[t.ID] = map[string]bool{}
+		for _, stat := range t.Stats {
+			types[t.ID][stat] = true
+		}
+	}
+	for id, c := range d.Runtime.Actions {
+		a := actions[id]
+		if a == nil || a.ConfigID() != c.ConfigID {
+			return ErrInvalid
+		}
+		definition := a.Definition()
+		if len(c.ActorTypes) != len(definition.ActorBindings) || len(c.StatBindings) != len(definition.StatSlots) {
+			return ErrInvalid
+		}
+		for _, b := range definition.ActorBindings {
+			if types[c.ActorTypes[b.Name]] == nil {
+				return ErrInvalid
+			}
+		}
+		for _, s := range definition.StatSlots {
+			if c.StatBindings[s.Name] == "" {
+				return ErrInvalid
+			}
+		}
+		for _, scope := range definition.ReadScope {
+			if !types[c.ActorTypes[scope.ActorBinding]][c.StatBindings[scope.StatSlot]] {
+				return ErrInvalid
+			}
+		}
+		for _, scope := range definition.MutationScope {
+			if !types[c.ActorTypes[scope.ActorBinding]][c.StatBindings[scope.StatSlot]] {
+				return ErrInvalid
+			}
+		}
+	}
+	return nil
+}
+
+func (p *Platform) CreateActor(ctx context.Context, token, requestID, typeID, revision, recovery string) (PublicActor, error) {
+	if revision == "" || recovery == "" {
+		return PublicActor{}, ErrInvalid
+	}
+	err := p.identity.WithSession(ctx, token, "player", func(principal identity.Principal) error {
+		if principal.RecoveryEpoch != recovery {
+			return ErrConflict
+		}
+		return p.store.transact(ctx, func(state stateTx) error {
+			d, err := state.(*sqliteTx).activeDefinition()
+			if err != nil {
+				return err
+			}
+			if d.Revision != revision {
+				return ErrConflict
+			}
+			if d.Runtime == nil {
+				return ErrInvalid
+			}
+			for _, allowed := range d.Runtime.PlayerActorTypes {
+				if typeID == allowed {
+					return nil
+				}
+			}
+			return identity.ErrForbidden
+		})
+	})
+	if err != nil {
+		return PublicActor{}, err
+	}
+	grant, err := p.identity.ReserveActor(ctx, token, requestID, typeID, 1)
+	if err != nil {
+		return PublicActor{}, err
+	}
+	if grant.Status == "pending" {
+		err = p.identity.WithSession(ctx, token, "player", func(principal identity.Principal) error {
+			if principal.RecoveryEpoch != recovery {
+				return ErrConflict
+			}
+			_, err := p.store.CreateActor(ctx, grant.ActorID, typeID, revision)
+			if errors.Is(err, ErrActorExists) {
+				return nil
+			}
+			return err
+		})
+		if err != nil {
+			return PublicActor{}, err
+		}
+	}
+	if err = p.identity.ActivateActor(ctx, token, grant.ActorID, func(g identity.ActorGrant) error {
+		actor, err := p.store.Actor(ctx, g.ActorID)
+		if err != nil {
+			return err
+		}
+		if actor.ActorType != g.ActorType {
+			return identity.ErrForbidden
+		}
+		return nil
+	}); err != nil {
+		return PublicActor{}, err
+	}
+	return p.Get(ctx, token, grant.ActorID)
+}
+
+func (p *Platform) Get(ctx context.Context, token, actorID string) (PublicActor, error) {
+	var result PublicActor
+	err := p.identity.WithActors(ctx, token, func(_ identity.Principal, grants []identity.ActorGrant) error {
+		owned := map[string]bool{}
+		for _, g := range grants {
+			owned[g.ActorID] = true
+		}
+		return p.store.transact(ctx, func(state stateTx) error {
+			t := state.(*sqliteTx)
+			d, err := t.activeDefinition()
+			if err != nil {
+				return err
+			}
+			actors, err := t.actors()
+			if err != nil {
+				return err
+			}
+			profiles, err := t.actorProfiles()
+			if err != nil {
+				return err
+			}
+			a, exists := actors[actorID]
+			if !exists || d.Runtime == nil {
+				return ErrTargetUnavailable
+			}
+			policy := d.Runtime.ActorPolicies[profiles[actorID].TypeID]
+			if !owned[actorID] && !policy.Public {
+				return ErrTargetUnavailable
+			}
+			result = projectActor(a, profiles[actorID].TypeID, policy, owned[actorID])
+			return nil
+		})
+	})
+	return result, err
+}
+func projectActor(a Actor, typeID string, policy ActorViewPolicy, owned bool) PublicActor {
+	result := PublicActor{ID: a.ID, Type: typeID, Stats: map[string]combatconfig.Integer{}}
+	fields := append([]string(nil), policy.PublicStats...)
+	if owned {
+		fields = append(fields, policy.OwnerStats...)
+	}
+	for _, stat := range fields {
+		if value, exists := a.Stats[stat]; exists {
+			result.Stats[stat] = combatconfig.Integer(value)
+		}
+	}
+	return result
+}
+
+type PlayerState struct {
+	RecoveryEpoch string        `json:"recoveryEpoch"`
+	AccountID     string        `json:"accountId"`
+	Revision      string        `json:"revision"`
+	ActorTypes    []string      `json:"actorTypes"`
+	Actors        []PublicActor `json:"actors"`
+	Actions       []string      `json:"actions"`
+	Forms         []ActionForm  `json:"forms"`
+}
+type ActionForm struct {
+	ActionID string            `json:"actionId"`
+	Schema   json.RawMessage   `json:"schema"`
+	Targets  map[string]string `json:"targets"`
+}
+
+func (p *Platform) State(ctx context.Context, token string) (PlayerState, error) {
+	var result PlayerState
+	err := p.identity.WithActors(ctx, token, func(principal identity.Principal, grants []identity.ActorGrant) error {
+		return p.store.transact(ctx, func(state stateTx) error {
+			t := state.(*sqliteTx)
+			d, err := t.activeDefinition()
+			if err != nil {
+				return err
+			}
+			if d.Runtime == nil {
+				return ErrInvalid
+			}
+			actors, err := t.actors()
+			if err != nil {
+				return err
+			}
+			profiles, err := t.actorProfiles()
+			if err != nil {
+				return err
+			}
+			result = PlayerState{AccountID: principal.AccountID, RecoveryEpoch: principal.RecoveryEpoch, Revision: d.Revision, ActorTypes: append([]string(nil), d.Runtime.PlayerActorTypes...), Actors: []PublicActor{}, Actions: []string{}}
+			for _, g := range grants {
+				a, exists := actors[g.ActorID]
+				if !exists || profiles[g.ActorID].TypeID != g.ActorType {
+					continue
+				}
+				result.Actors = append(result.Actors, projectActor(a, g.ActorType, d.Runtime.ActorPolicies[g.ActorType], true))
+			}
+			for id := range d.Runtime.Actions {
+				result.Actions = append(result.Actions, id)
+				registered := p.actions[id]
+				if registered == nil {
+					continue
+				}
+				definition := registered.Definition()
+				form := ActionForm{ActionID: id, Schema: append([]byte(nil), definition.InputSchemaJson...), Targets: map[string]string{}}
+				for _, b := range definition.ActorBindings {
+					if b.From == pb.ActorBindingDefinition_INPUT_FIELD {
+						form.Targets[b.Field] = d.Runtime.Actions[id].ActorTypes[b.Name]
+					}
+				}
+				result.Forms = append(result.Forms, form)
+			}
+			sort.Strings(result.Actions)
+			sort.Slice(result.Forms, func(i, j int) bool { return result.Forms[i].ActionID < result.Forms[j].ActionID })
+			return nil
+		})
+	})
+	return result, err
+}
+
+// Targets is an initially bounded display search, not an Action dependency.
+// Only explicitly public actor types/fields may influence this listing.
+func (p *Platform) Targets(ctx context.Context, token, typeID string, limit int) ([]PublicActor, error) {
+	if limit < 1 || limit > 50 {
+		return nil, ErrInvalid
+	}
+	var result = []PublicActor{}
+	err := p.identity.WithSession(ctx, token, "player", func(identity.Principal) error {
+		return p.store.transact(ctx, func(state stateTx) error {
+			t := state.(*sqliteTx)
+			d, err := t.activeDefinition()
+			if err != nil {
+				return err
+			}
+			if d.Runtime == nil || !d.Runtime.ActorPolicies[typeID].Public {
+				return ErrTargetUnavailable
+			}
+			actors, err := t.actors()
+			if err != nil {
+				return err
+			}
+			profiles, err := t.actorProfiles()
+			if err != nil {
+				return err
+			}
+			var ids []string
+			for id := range actors {
+				if profiles[id].TypeID == typeID {
+					ids = append(ids, id)
+				}
+			}
+			sort.Strings(ids)
+			for _, id := range ids {
+				if len(result) >= limit {
+					break
+				}
+				result = append(result, projectActor(actors[id], typeID, d.Runtime.ActorPolicies[typeID], false))
+			}
+			return nil
+		})
+	})
+	return result, err
+}
+
+func (p *Platform) Lookup(ctx context.Context, token string, input PlayerInput) (RequestView, error) {
+	var view RequestView
+	err := p.identity.WithSession(ctx, token, "player", func(principal identity.Principal) error {
+		var err error
+		view, err = p.requests.Lookup(ctx, principal.AccountID, input)
+		return err
+	})
+	return view, err
+}
+
+func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput, expectedRevision string) (view RequestView, err error) {
+	principal, err := p.identity.Resolve(ctx, token)
+	if err != nil {
+		return RequestView{}, err
+	}
+	if input.RecoveryEpoch == "" || input.RecoveryEpoch != principal.RecoveryEpoch {
+		return RequestView{}, ErrConflict
+	}
+	var schema *InputSchema
+	if action := p.actions[input.ActionID]; action != nil {
+		profile, raw := action.InputSchema()
+		schema = &InputSchema{Profile: profile, JSON: raw}
+	}
+	var claim *Claim
+	err = p.identity.WithSession(ctx, token, "player", func(current identity.Principal) error {
+		if current.AccountID != principal.AccountID || current.RecoveryEpoch != input.RecoveryEpoch {
+			return ErrConflict
+		}
+		var acquireErr error
+		claim, view, acquireErr = p.requests.Acquire(ctx, current.AccountID, input, schema)
+		return acquireErr
+	})
+	if err != nil || claim == nil {
+		return view, err
+	}
+	defer func() {
+		if err != nil {
+			cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = p.requests.Retryable(cleanup, claim)
+		}
+	}()
+	var definition Definition
+	var config ActionConfig
+	var bound registration.Binding
+	var snapshots []*pb.ActorSnapshot
+	var actorEpoch string
+	err = p.identity.WithActor(ctx, token, input.ActorID, "", func(_ identity.Principal, grant identity.ActorGrant) error {
+		actorEpoch = grant.Epoch
+		return p.store.transact(ctx, func(state stateTx) error {
+			t := state.(*sqliteTx)
+			d, err := t.activeDefinition()
+			if err != nil {
+				return err
+			}
+			if d.Runtime == nil {
+				return ErrInvalid
+			}
+			if expectedRevision == "" || d.Revision != expectedRevision {
+				return ErrConflict
+			}
+			definition = *d
+			if err = validateRuntimeActions(*d, p.actions); err != nil {
+				return err
+			}
+			var exists bool
+			config, exists = d.Runtime.Actions[input.ActionID]
+			if !exists {
+				return ErrInvalid
+			}
+			bound, err = p.actions[input.ActionID].Bind(input.ActorID, claim.Parameters, config.StatBindings)
+			if err != nil {
+				return ErrInvalid
+			}
+			actors, err := t.actors()
+			if err != nil {
+				return err
+			}
+			profiles, err := t.actorProfiles()
+			if err != nil {
+				return err
+			}
+			for name, id := range bound.Actors {
+				if _, exists := actors[id]; !exists || profiles[id].TypeID != config.ActorTypes[name] {
+					return ErrTargetUnavailable
+				}
+				if id != input.ActorID && !d.Runtime.ActorPolicies[profiles[id].TypeID].Public {
+					return ErrTargetUnavailable
+				}
+			}
+			for id, a := range actors {
+				snapshot := &pb.ActorSnapshot{ActorId: id, Version: a.Version}
+				for stat, value := range a.Stats {
+					if bound.CanRead(id, stat) {
+						snapshot.Stats = append(snapshot.Stats, &pb.StatValue{StatId: stat, Value: value})
+					}
+				}
+				if len(snapshot.Stats) > 0 {
+					snapshots = append(snapshots, snapshot)
+				}
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return RequestView{}, err
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	authorize := func(ctx context.Context) error {
+		return p.identity.WithActor(ctx, token, input.ActorID, actorEpoch, func(identity.Principal, identity.ActorGrant) error { return nil })
+	}
+	read := func(ctx context.Context, id string, stats []string) (*pb.ActorSnapshot, error) {
+		var result *pb.ActorSnapshot
+		err := p.identity.WithActor(ctx, token, input.ActorID, actorEpoch, func(identity.Principal, identity.ActorGrant) error {
+			return p.store.transact(ctx, func(state stateTx) error {
+				t := state.(*sqliteTx)
+				d, err := t.activeDefinition()
+				if err != nil {
+					return err
+				}
+				if d.Revision != definition.Revision {
+					return execution.ErrConflict
+				}
+				actors, err := t.actors()
+				if err != nil {
+					return err
+				}
+				a, exists := actors[id]
+				if !exists {
+					return nil
+				}
+				result = &pb.ActorSnapshot{ActorId: id, Version: a.Version}
+				for _, stat := range stats {
+					value, exists := a.Stats[stat]
+					if !exists {
+						return ErrInvalid
+					}
+					result.Stats = append(result.Stats, &pb.StatValue{StatId: stat, Value: value})
+				}
+				return nil
+			})
+		})
+		return result, err
+	}
+	request := &pb.ExecuteActionRequest{RequestId: claim.ExecutionID, ActionId: input.ActionID, ActorId: input.ActorID, ParametersJson: claim.Parameters, GameDefinitionVersion: definition.Revision, RulesJson: append([]byte(nil), config.Rules...)}
+	attempt, err := p.runtime.OpenExecution(rpcCtx, execution.Spec{Request: request, ConfigID: config.ConfigID, Stats: config.StatBindings, Initial: snapshots, Read: read, Authorize: authorize})
+	if err != nil {
+		return RequestView{}, executionError(err)
+	}
+	defer attempt.Close()
+	response, rpcErr := p.runtime.ExecuteAction(rpcCtx, attempt.Request())
+	if closeErr := attempt.CloseReads(); closeErr != nil {
+		return RequestView{}, executionError(closeErr)
+	}
+	if rpcErr != nil {
+		return RequestView{}, rpcErr
+	}
+	var public PublicResult
+	var status RequestState
+	err = attempt.Commit(func(deps map[string]uint64) error {
+		return p.identity.WithActor(rpcCtx, token, input.ActorID, actorEpoch, func(identity.Principal, identity.ActorGrant) error {
+			return p.store.transact(rpcCtx, func(state stateTx) error {
+				t := state.(*sqliteTx)
+				if err := p.requests.checkClaim(t, claim); err != nil {
+					return err
+				}
+				active, err := t.activeDefinition()
+				if err != nil {
+					return err
+				}
+				if active.Revision != definition.Revision {
+					return ErrConflict
+				}
+				actors, err := t.actors()
+				if err != nil {
+					return err
+				}
+				for id, v := range deps {
+					a, exists := actors[id]
+					if (v == 0 && exists) || (v != 0 && (!exists || a.Version != v)) {
+						return ErrConflict
+					}
+				}
+				if response == nil {
+					return ErrPlan
+				}
+				var mutations []*pb.Mutation
+				var events []*pb.EventIntent
+				switch result := response.Result.(type) {
+				case *pb.ExecuteActionResponse_Rejected:
+					if result.Rejected == nil || !contains(config.Rejections, result.Rejected.ReasonCode) {
+						return ErrPlan
+					}
+					public.Rejection = result.Rejected.ReasonCode
+					status = RequestRejected
+				case *pb.ExecuteActionResponse_Plan:
+					plan := result.Plan
+					if plan == nil || !contains(config.Outcomes, plan.Outcome) || len(plan.Mutations) > 64 || len(plan.Events) > 16 {
+						return ErrPlan
+					}
+					mutations, events = plan.Mutations, plan.Events
+					public.Outcome = plan.Outcome
+					status = RequestCommitted
+				default:
+					return ErrPlan
+				}
+				bounds := map[string]StatDefinition{}
+				for _, stat := range definition.EffectiveActorModel().Stats {
+					bounds[stat.ID] = stat
+				}
+				seen, next := map[string]bool{}, map[string]Actor{}
+				for _, mutation := range mutations {
+					adjust := mutation.GetAdjustStat()
+					if adjust == nil || adjust.Delta == 0 || !bound.CanMutate(adjust.ActorId, adjust.StatId) {
+						return ErrPlan
+					}
+					key := adjust.ActorId + "\x00" + adjust.StatId
+					if seen[key] {
+						return ErrPlan
+					}
+					seen[key] = true
+					a, exists := next[adjust.ActorId]
+					if !exists {
+						original, exists := actors[adjust.ActorId]
+						if !exists {
+							return ErrPlan
+						}
+						a = copyActor(original)
+					}
+					current, exists := a.Stats[adjust.StatId]
+					rangeDef, defined := bounds[adjust.StatId]
+					if !exists || !defined || a.Version == math.MaxUint64 || current < int64(rangeDef.Min) || current > int64(rangeDef.Max) || (adjust.Delta > 0 && current > math.MaxInt64-adjust.Delta) || (adjust.Delta < 0 && current < math.MinInt64-adjust.Delta) {
+						return ErrPlan
+					}
+					value := current + adjust.Delta
+					if value < int64(rangeDef.Min) || value > int64(rangeDef.Max) {
+						return ErrPlan
+					}
+					a.Stats[adjust.StatId] = value
+					next[a.ID] = a
+				}
+				for _, event := range events {
+					if err := validateEvent(event, config, bound); err != nil {
+						return err
+					}
+				}
+				result := Result{RequestID: claim.ExecutionID, Outcome: public.Outcome, Rejection: public.Rejection, Versions: map[string]uint64{}}
+				for id, a := range next {
+					a.Version++
+					if err = t.putActor(a); err != nil {
+						return err
+					}
+					result.Versions[id] = a.Version
+				}
+				fingerprint := sha256.Sum256(claim.Parameters)
+				if err = t.putRecord(claim.ExecutionID, record{fingerprint: fingerprint, result: result}); err != nil {
+					return err
+				}
+				for i, m := range mutations {
+					if err = t.appendMutation(claim.ExecutionID, i, m); err != nil {
+						return err
+					}
+				}
+				for i, event := range events {
+					if err = t.appendEvent(claim.ExecutionID, i, event); err != nil {
+						return err
+					}
+				}
+				publicJSON, err := json.Marshal(public)
+				if err != nil {
+					return err
+				}
+				return p.requests.commitClaim(t, claim, status, publicJSON)
+			})
+		})
+	})
+	if err != nil {
+		return RequestView{}, executionError(err)
+	}
+	publicJSON, _ := json.Marshal(public)
+	return RequestView{State: status, ExecutionID: claim.ExecutionID, Result: publicJSON}, nil
+}
+
+func contains(list []string, value string) bool {
+	for _, item := range list {
+		if item == value {
+			return true
+		}
+	}
+	return false
+}
+func validateEvent(event *pb.EventIntent, config ActionConfig, bound registration.Binding) error {
+	if event == nil || len(event.PayloadJson) > 4096 {
+		return ErrPlan
+	}
+	rule, exists := config.Events[event.Type]
+	if !exists {
+		return ErrPlan
+	}
+	schema, err := actioninput.Compile(actioninput.Profile, rule.Schema)
+	if err != nil {
+		return ErrPlan
+	}
+	normalized, err := schema.Normalize(event.PayloadJson)
+	if err != nil {
+		return ErrPlan
+	}
+	var payload map[string]any
+	if json.Unmarshal(normalized, &payload) != nil {
+		return ErrPlan
+	}
+	for field, binding := range rule.ActorFields {
+		if payload[field] != bound.Actors[binding] {
+			return ErrPlan
+		}
+	}
+	return nil
+}
