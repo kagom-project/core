@@ -154,6 +154,48 @@ func TestSecurityChangeHoldsSurviveRestartAndLateLogin(t *testing.T) {
 	}
 }
 
+func TestLookupSecurityChangeSurvivesRestart(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "operations.db")
+	s := newStore(t, path)
+	login(t, s, "one")
+	check := func(want string) {
+		t.Helper()
+		got, err := s.LookupChange(ctx, "operation", testIssuer, "one")
+		if err != nil || got != (SecurityChange{ID: "operation", Kind: "recovery.use", Status: want, Sequence: 1}) {
+			t.Fatalf("lookup: %+v, %v", got, err)
+		}
+	}
+	if err := s.PrepareChange(ctx, "operation", testIssuer, "one", "recovery.use", 1); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = newStore(t, path)
+	check("prepared")
+	if _, err := s.LookupChange(ctx, "operation", testIssuer, "two"); !errors.Is(err, ErrConflict) {
+		t.Fatal("lookup must match subject", err)
+	}
+	if err := s.FinishChange(ctx, "operation", testIssuer, "one", false); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = newStore(t, path)
+	check("completed")
+	if err := s.PrepareChange(ctx, "next", testIssuer, "one", "logout.all", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishChange(ctx, "next", testIssuer, "one", true); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = newStore(t, path)
+	got, err := s.LookupChange(ctx, "next", testIssuer, "one")
+	if err != nil || got.Status != "cancelled" || got.Sequence != 2 {
+		t.Fatalf("cancelled lookup: %+v, %v", got, err)
+	}
+	check("completed")
+}
+
 func TestCancelledSecurityChangeDoesNotRestoreSessions(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "operations.db")

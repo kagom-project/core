@@ -350,6 +350,28 @@ func (s *Store) PrepareChange(ctx context.Context, id, issuer, subject, kind str
 	})
 }
 
+// SecurityChange records the durable outcome of one Core security operation.
+type SecurityChange struct {
+	ID, Kind, Status string
+	Sequence         int64
+}
+
+// LookupChange is for the trusted authentication adapter. It reports Core's
+// record only; it does not establish the outcome of the provider's operation.
+func (s *Store) LookupChange(ctx context.Context, id, issuer, subject string) (SecurityChange, error) {
+	var change SecurityChange
+	err := s.db.QueryRowContext(ctx,
+		"SELECT id,kind,status,sequence FROM security_operations WHERE id=? AND issuer=? AND subject=?",
+		id, issuer, subject).Scan(&change.ID, &change.Kind, &change.Status, &change.Sequence)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SecurityChange{}, ErrConflict
+	}
+	if err != nil {
+		return SecurityChange{}, err
+	}
+	return change, nil
+}
+
 // FinishChange is called only after the adapter verified durable provider state
 // outside our transaction. Cancelling never restores old sessions/epochs.
 func (s *Store) FinishChange(ctx context.Context, id, issuer, subject string, cancelled bool) error {
