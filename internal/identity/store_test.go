@@ -154,6 +154,54 @@ func TestSecurityChangeHoldsSurviveRestartAndLateLogin(t *testing.T) {
 	}
 }
 
+func TestCancelledSecurityChangeDoesNotRestoreSessions(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "operations.db")
+	s := newStore(t, path)
+	old := login(t, s, "one")
+	other := login(t, s, "two")
+	if err := s.PrepareChange(ctx, "first", testIssuer, "one", "recovery.use", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishChange(ctx, "first", testIssuer, "one", true); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = newStore(t, path)
+	if _, err := s.Resolve(ctx, old.Token); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatal("cancelled change restored old session", err)
+	}
+	if _, err := s.Resolve(ctx, other.Token); err != nil {
+		t.Fatal("unrelated account affected", err)
+	}
+	fresh := login(t, s, "one")
+	if fresh.AccountID != old.AccountID {
+		t.Fatal("account identity changed")
+	}
+	if err := s.FinishChange(ctx, "first", testIssuer, "one", true); err != nil {
+		t.Fatal("duplicate cancellation", err)
+	}
+	if _, err := s.Resolve(ctx, fresh.Token); err != nil {
+		t.Fatal("duplicate cancellation affected fresh session", err)
+	}
+	if err := s.PrepareChange(ctx, "second", testIssuer, "one", "logout.all", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishChange(ctx, "first", testIssuer, "one", true); err != nil {
+		t.Fatal("late duplicate cancellation", err)
+	}
+	during, err := s.BeginLogin(ctx, testIssuer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CompleteLogin(ctx, during.State, Verified{Issuer: testIssuer, Subject: "one", Nonce: during.Nonce}); !errors.Is(err, ErrPending) {
+		t.Fatal("previous cancellation affected current hold", err)
+	}
+	if err := s.FinishChange(ctx, "second", testIssuer, "one", false); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSessionDeadlineAndGuardSerializesRevocation(t *testing.T) {
 	ctx := context.Background()
 	s := newStore(t, filepath.Join(t.TempDir(), "ops.db"))
