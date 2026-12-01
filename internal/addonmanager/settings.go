@@ -74,3 +74,39 @@ func (s *Settings) SetEnabled(ctx context.Context, manager *Manager, enabled boo
 		return s.save(ctx, manager.Manifest.AddonID, enabled)
 	})
 }
+
+// RuntimeStatus contains the persisted operator intent and runtime-only
+// admission status. Full game readiness additionally requires game checks.
+type RuntimeStatus struct {
+	Enabled bool
+	State   string
+	Reason  string
+}
+
+// Status reads a running manager atomically with its admission policy.
+// A missing manager represents an installed addon that has not started.
+func (s *Settings) Status(ctx context.Context, addonID string, m *Manager) (RuntimeStatus, error) {
+	if m != nil {
+		if m.Manifest.AddonID != addonID || m.hub == nil {
+			return RuntimeStatus{}, errors.New("runtime identity or protocol mismatch")
+		}
+		enabled, reason := m.hub.RuntimeStatus()
+		return runtimeStatus(enabled, reason), nil
+	}
+	enabled, err := s.Enabled(ctx, addonID)
+	if err != nil {
+		return RuntimeStatus{}, err
+	}
+	return runtimeStatus(enabled, "NOT_RUNNING"), nil
+}
+
+func runtimeStatus(enabled bool, reason string) RuntimeStatus {
+	state := "BLOCKED"
+	if !enabled {
+		state = "INACTIVE"
+	}
+	if enabled && reason == "" {
+		state = "READY"
+	}
+	return RuntimeStatus{Enabled: enabled, State: state, Reason: reason}
+}

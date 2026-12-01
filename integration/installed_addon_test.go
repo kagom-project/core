@@ -38,6 +38,13 @@ func TestInstalledCombatPersistentGame(t *testing.T) {
 		}
 		return m
 	}
+	checkStatus := func(m *addonmanager.Manager, enabled bool, state, reason string) {
+		t.Helper()
+		got, err := settings.Status(ctx, "combat", m)
+		if err != nil || got.Enabled != enabled || got.State != state || got.Reason != reason {
+			t.Fatal("runtime status", got, err)
+		}
+	}
 	d := platformDefinition(t)
 	ops, err := identity.Open(ctx, filepath.Join(dir, "ops.db"))
 	if err != nil {
@@ -51,6 +58,8 @@ func TestInstalledCombatPersistentGame(t *testing.T) {
 	}
 	defer func() { game.Close() }()
 	m := start()
+	defer m.Close()
+	checkStatus(m, false, "INACTIVE", "DISABLED")
 	p, err := engine.NewPlatform(ctx, game, ops, m, m.Description)
 	if err != nil {
 		m.Close()
@@ -76,6 +85,7 @@ func TestInstalledCombatPersistentGame(t *testing.T) {
 	if err := settings.SetEnabled(ctx, m, true); err != nil {
 		t.Fatal(err)
 	}
+	checkStatus(m, true, "READY", "")
 	result, err := p.Execute(ctx, one.Token, input, d.Revision)
 	m.Close()
 	if err != nil || result.State != engine.RequestCommitted {
@@ -159,5 +169,50 @@ func TestInstalledCombatPersistentGame(t *testing.T) {
 	target, err = p.Get(ctx, one.Token, b.ID)
 	if err != nil || target.Stats["sample.hp"] != 20 {
 		t.Fatal(target, err)
+	}
+
+	checkStatus(m, true, "READY", "")
+	if err := m.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	<-m.Exited()
+	checkStatus(m, true, "BLOCKED", "PROCESS_STOPPED")
+	if err := settings.SetEnabled(ctx, m, false); err != nil {
+		t.Fatal(err)
+	}
+	checkStatus(m, false, "INACTIVE", "PROCESS_STOPPED")
+	if err := settings.SetEnabled(ctx, m, true); err != nil {
+		t.Fatal(err)
+	}
+	checkStatus(m, true, "BLOCKED", "PROCESS_STOPPED")
+	retry := platformInput("attack-after-stop", a.ID, b.ID, principal.RecoveryEpoch)
+	if _, err := p.Execute(ctx, one.Token, retry, d.Revision); err == nil {
+		t.Fatal("stopped addon admitted action")
+	}
+	m.Close()
+	if failed, err := settings.Start(ctx, filepath.Join(dir, "missing.json"), nil); err == nil || failed != nil {
+		t.Fatal("missing manifest started")
+	}
+	checkStatus(nil, true, "BLOCKED", "NOT_RUNNING")
+	m, err = settings.Start(ctx, path, []string{"stats.read"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkStatus(m, true, "BLOCKED", "CAPABILITY_MISSING")
+	m.Close()
+	m = start()
+	defer m.Close()
+	checkStatus(m, true, "READY", "")
+	p, err = engine.NewPlatform(ctx, game, ops, m, m.Description)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err = p.Get(ctx, one.Token, b.ID)
+	if err != nil || target.Stats["sample.hp"] != 20 {
+		t.Fatal(target, err)
+	}
+	saved, err = p.Lookup(ctx, one.Token, input)
+	if err != nil || saved.ExecutionID != result.ExecutionID {
+		t.Fatal(saved, err)
 	}
 }

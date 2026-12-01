@@ -37,7 +37,7 @@ type Runtime interface {
 }
 
 // Policy is explicit host configuration, separate from requested capabilities.
-// It is immutable for this development runtime; live Owner Grant APIs follow.
+// Granted is fixed for this development runtime; live Owner Grant APIs follow.
 type Policy struct {
 	Enabled bool
 	Granted []string
@@ -89,6 +89,28 @@ func (h *Hub) allowed(action string) bool {
 	}
 	return true
 }
+
+// RuntimeStatus reports runtime admission only, not game-wide readiness.
+func (h *Hub) RuntimeStatus() (enabled bool, reason string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.active {
+		return h.policy.Enabled, "PROCESS_STOPPED"
+	}
+	if len(h.actions) == 0 {
+		return h.policy.Enabled, "NOT_REGISTERED"
+	}
+	if !h.policy.Enabled {
+		return false, "DISABLED"
+	}
+	for id := range h.actions {
+		if !h.allowed(id) {
+			return true, "CAPABILITY_MISSING"
+		}
+	}
+	return true, ""
+}
+
 func (h *Hub) Stop() { h.mu.Lock(); defer h.mu.Unlock(); h.active = false }
 
 // SetEnabled serializes the durable setting change with final commits.
@@ -96,7 +118,7 @@ func (h *Hub) Stop() { h.mu.Lock(); defer h.mu.Unlock(); h.active = false }
 func (h *Hub) SetEnabled(enabled bool, persist func() error) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !h.active || persist == nil {
+	if persist == nil {
 		return ErrUnavailable
 	}
 	if h.policy.Enabled == enabled {
