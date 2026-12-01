@@ -3,7 +3,9 @@ package integration
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"game-platform-poc/core/internal/addonmanager"
@@ -17,12 +19,18 @@ func TestInstalledCombatPersistentGame(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "packages")
 	archive := filepath.Join(filepath.Dir(artifacts(t)), "dist", "combat-query.zip")
-	path, err := addonmanager.InstallZIP(root, archive)
-	if err != nil {
-		t.Fatal(err)
+	install := func(archive string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, filepath.Join(artifacts(t), "addon-install"), "-root", root, "-zip", archive)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("addon-install: %v: %s", err, out)
+		}
+		return strings.TrimSpace(string(out))
 	}
-	if again, err := addonmanager.InstallZIP(root, archive); err != nil || again != path {
-		t.Fatal("repeated install", again, err)
+	path := install(archive)
+	if again := install(archive); again != path {
+		t.Fatal("repeated install", again)
 	}
 	settingsPath := filepath.Join(dir, "addons.db")
 	settings, err := addonmanager.OpenSettings(ctx, settingsPath)
@@ -131,9 +139,9 @@ func TestInstalledCombatPersistentGame(t *testing.T) {
 	}
 	m.Close()
 	nextArchive := filepath.Join(filepath.Dir(artifacts(t)), "dist", "combat-query-next.zip")
-	nextPath, err := addonmanager.InstallZIP(root, nextArchive)
-	if err != nil || nextPath == path {
-		t.Fatal("install updated distribution", nextPath, err)
+	nextPath := install(nextArchive)
+	if nextPath == path {
+		t.Fatal("install updated distribution", nextPath)
 	}
 	if err := settings.Close(); err != nil {
 		t.Fatal(err)
