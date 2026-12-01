@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"time"
 
 	pb "game-platform-poc/protocol/gen/addonv1"
@@ -59,41 +60,9 @@ func Start(ctx context.Context, manifestPath string) (_ *Manager, err error) {
 // StartWithPolicy separates host permission from Manifest requests. The policy
 // is fixed for this development process, not a persisted Owner Grant API.
 func StartWithPolicy(ctx context.Context, manifestPath string, policy execution.Policy) (_ *Manager, err error) {
-	data, err := os.ReadFile(manifestPath)
+	manifest, executable, err := validateManifest(manifestPath)
 	if err != nil {
 		return nil, err
-	}
-	var manifest Manifest
-	if err = json.Unmarshal(data, &manifest); err != nil {
-		return nil, err
-	}
-	if manifest.AddonID != "combat" || manifest.Version == "" || (manifest.ProtocolVersion != "1" && manifest.ProtocolVersion != registration.RuntimeVersion) || manifest.OS != runtime.GOOS || manifest.Arch != runtime.GOARCH {
-		return nil, errors.New("incompatible manifest identity/protocol/OS/arch")
-	}
-	legacyCapabilities := reflect.DeepEqual(manifest.Capabilities, []string{"stat.adjust:en", "stat.adjust:hp"})
-	configuredCapabilities := reflect.DeepEqual(manifest.Capabilities, []string{"stats.read", "stats.adjust"})
-	if manifest.ProtocolVersion == registration.RuntimeVersion {
-		if combatconfig.Decode(data, &manifest) != nil || combatconfig.Require(data, "addonId", "version", "protocolVersion", "os", "arch", "executable", "sha256", "actions", "capabilities") != nil || !configuredCapabilities {
-			return nil, errors.New("invalid typed manifest")
-		}
-	}
-	if !reflect.DeepEqual(manifest.Actions, []string{"combat.attack"}) || !(legacyCapabilities || configuredCapabilities) {
-		return nil, errors.New("unsupported action/capabilities")
-	}
-	if filepath.Base(manifest.Executable) != manifest.Executable || manifest.Executable == "." || manifest.Executable == "" {
-		return nil, errors.New("executable must be a package-local filename")
-	}
-	executable, err := filepath.Abs(filepath.Join(filepath.Dir(manifestPath), manifest.Executable))
-	if err != nil {
-		return nil, err
-	}
-	binary, err := os.ReadFile(executable)
-	if err != nil {
-		return nil, err
-	}
-	sum := sha256.Sum256(binary)
-	if hex.EncodeToString(sum[:]) != manifest.SHA256 {
-		return nil, errors.New("binary checksum mismatch")
 	}
 	dir, err := os.MkdirTemp("", "gp-")
 	if err != nil {
@@ -260,4 +229,44 @@ func (m *Manager) Close() {
 	if m.dir != "" {
 		_ = os.RemoveAll(m.dir)
 	}
+}
+
+func validateManifest(manifestPath string) (Manifest, string, error) {
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return Manifest{}, "", err
+	}
+	var manifest Manifest
+	if err = json.Unmarshal(data, &manifest); err != nil {
+		return Manifest{}, "", err
+	}
+	if manifest.AddonID != "combat" || manifest.Version == "" || (manifest.ProtocolVersion != "1" && manifest.ProtocolVersion != registration.RuntimeVersion) || manifest.OS != runtime.GOOS || manifest.Arch != runtime.GOARCH {
+		return Manifest{}, "", errors.New("incompatible manifest identity/protocol/OS/arch")
+	}
+	legacyCapabilities := reflect.DeepEqual(manifest.Capabilities, []string{"stat.adjust:en", "stat.adjust:hp"})
+	configuredCapabilities := reflect.DeepEqual(manifest.Capabilities, []string{"stats.read", "stats.adjust"})
+	if manifest.ProtocolVersion == registration.RuntimeVersion {
+		if combatconfig.Decode(data, &manifest) != nil || combatconfig.Require(data, "addonId", "version", "protocolVersion", "os", "arch", "executable", "sha256", "actions", "capabilities") != nil || !configuredCapabilities {
+			return Manifest{}, "", errors.New("invalid typed manifest")
+		}
+	}
+	if !reflect.DeepEqual(manifest.Actions, []string{"combat.attack"}) || !(legacyCapabilities || configuredCapabilities) {
+		return Manifest{}, "", errors.New("unsupported action/capabilities")
+	}
+	if filepath.Base(manifest.Executable) != manifest.Executable || manifest.Executable == "." || manifest.Executable == ".." || manifest.Executable == "" || strings.ContainsAny(manifest.Executable, "/\\:") {
+		return Manifest{}, "", errors.New("executable must be a package-local filename")
+	}
+	executable, err := filepath.Abs(filepath.Join(filepath.Dir(manifestPath), manifest.Executable))
+	if err != nil {
+		return Manifest{}, "", err
+	}
+	binary, err := os.ReadFile(executable)
+	if err != nil {
+		return Manifest{}, "", err
+	}
+	sum := sha256.Sum256(binary)
+	if hex.EncodeToString(sum[:]) != manifest.SHA256 {
+		return Manifest{}, "", errors.New("binary checksum mismatch")
+	}
+	return manifest, executable, nil
 }
