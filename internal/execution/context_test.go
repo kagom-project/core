@@ -101,6 +101,35 @@ func TestContextAuthenticationScopeAndReadDependencies(t *testing.T) {
 	}
 }
 
+func TestDisableAndReenableInvalidatesOldAttempt(t *testing.T) {
+	h, a := hubFixture(t, func(_ context.Context, id string, stats []string) (*pb.ActorSnapshot, error) {
+		return snapshot(id, 7, stats), nil
+	})
+	persistErr := errors.New("configuration write failed")
+	if err := h.SetEnabled(false, func() error { return persistErr }); !errors.Is(err, persistErr) {
+		t.Fatal(err)
+	}
+	if _, err := h.Query(authenticated(h.token), query(a, `{"actorBinding":"source","statSlots":["costStat"]}`)); err != nil {
+		t.Fatal("failed setting change affected current attempt", err)
+	}
+	if err := h.SetEnabled(false, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Query(authenticated(h.token), query(a, `{"actorBinding":"source","statSlots":["costStat"]}`)); status.Code(err) != codes.FailedPrecondition {
+		t.Fatal("disabled runtime accepted query", err)
+	}
+	if err := h.SetEnabled(true, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.CloseReads()
+	if err := a.Commit(func(map[string]uint64) error {
+		t.Fatal("invalidated attempt reached commit")
+		return nil
+	}); err == nil {
+		t.Fatal("old attempt accepted")
+	}
+}
+
 func TestContextAbsenceAndChangedReread(t *testing.T) {
 	for _, absence := range []bool{false, true} {
 		version := uint64(1)

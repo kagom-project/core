@@ -90,6 +90,29 @@ func (h *Hub) allowed(action string) bool {
 	return true
 }
 func (h *Hub) Stop() { h.mu.Lock(); defer h.mu.Unlock(); h.active = false }
+
+// SetEnabled serializes the durable setting change with final commits.
+// persist must only perform local persistence and must not call back into Hub.
+func (h *Hub) SetEnabled(enabled bool, persist func() error) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.active || persist == nil {
+		return ErrUnavailable
+	}
+	if h.policy.Enabled == enabled {
+		return nil
+	}
+	if err := persist(); err != nil {
+		return err
+	}
+	h.policy.Enabled = enabled
+	for _, attempt := range h.attempts {
+		attempt.mu.Lock()
+		attempt.failure = ErrUnavailable
+		attempt.mu.Unlock()
+	}
+	return nil
+}
 func (h *Hub) Register(actions map[string]*registration.Action) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()

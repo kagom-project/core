@@ -193,6 +193,15 @@ func (m *Manager) OpenExecution(ctx context.Context, spec execution.Spec) (*exec
 	}
 	return m.hub.Open(ctx, spec)
 }
+
+// SetEnabled changes admission and invalidates in-flight work together with
+// the operator's local durable configuration update.
+func (m *Manager) SetEnabled(enabled bool, persist func() error) error {
+	if m.hub == nil {
+		return execution.ErrUnavailable
+	}
+	return m.hub.SetEnabled(enabled, persist)
+}
 func (m *Manager) ExecuteAction(ctx context.Context, r *pb.ExecuteActionRequest, opts ...grpc.CallOption) (*pb.ExecuteActionResponse, error) {
 	return m.Client.ExecuteAction(ctx, r, opts...)
 }
