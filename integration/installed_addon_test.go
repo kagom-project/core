@@ -8,7 +8,7 @@ import (
 
 	"game-platform-poc/core/internal/addonmanager"
 	"game-platform-poc/core/internal/engine"
-	"game-platform-poc/core/internal/execution"
+
 	"game-platform-poc/core/internal/identity"
 )
 
@@ -24,9 +24,15 @@ func TestInstalledCombatPersistentGame(t *testing.T) {
 	if again, err := addonmanager.InstallZIP(root, archive); err != nil || again != path {
 		t.Fatal("repeated install", again, err)
 	}
+	settingsPath := filepath.Join(dir, "addons.db")
+	settings, err := addonmanager.OpenSettings(ctx, settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { settings.Close() }()
 	start := func() *addonmanager.Manager {
 		t.Helper()
-		m, err := addonmanager.StartWithPolicy(ctx, path, execution.Policy{Enabled: true, Granted: []string{"stats.read", "stats.adjust"}})
+		m, err := settings.Start(ctx, path, []string{"stats.read", "stats.adjust"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -64,12 +70,28 @@ func TestInstalledCombatPersistentGame(t *testing.T) {
 		t.Fatal(err)
 	}
 	input := platformInput("attack", a.ID, b.ID, principal.RecoveryEpoch)
+	if _, err := p.Execute(ctx, one.Token, input, d.Revision); err == nil {
+		t.Fatal("new installation admitted action before enable")
+	}
+	if err := settings.SetEnabled(ctx, m, true); err != nil {
+		t.Fatal(err)
+	}
 	result, err := p.Execute(ctx, one.Token, input, d.Revision)
 	m.Close()
 	if err != nil || result.State != engine.RequestCommitted {
 		t.Fatal(result, err)
 	}
 	game.Close()
+	if err := settings.Close(); err != nil {
+		t.Fatal(err)
+	}
+	settings, err = addonmanager.OpenSettings(ctx, settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enabled, err := settings.Enabled(ctx, m.Manifest.AddonID); err != nil || !enabled {
+		t.Fatal("enabled state not persisted", enabled, err)
+	}
 	game, err = engine.OpenConfiguredSQLite(ctx, gamePath, d)
 	if err != nil {
 		t.Fatal(err)
@@ -88,6 +110,12 @@ func TestInstalledCombatPersistentGame(t *testing.T) {
 	if err != nil || target.Stats["sample.hp"] != 60 {
 		t.Fatal(target, err)
 	}
+	if err := settings.SetEnabled(ctx, m, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Execute(ctx, one.Token, platformInput("disabled", a.ID, b.ID, principal.RecoveryEpoch), d.Revision); err == nil {
+		t.Fatal("disabled addon admitted action")
+	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal(err)
 	}
@@ -96,6 +124,13 @@ func TestInstalledCombatPersistentGame(t *testing.T) {
 	nextPath, err := addonmanager.InstallZIP(root, nextArchive)
 	if err != nil || nextPath == path {
 		t.Fatal("install updated distribution", nextPath, err)
+	}
+	if err := settings.Close(); err != nil {
+		t.Fatal(err)
+	}
+	settings, err = addonmanager.OpenSettings(ctx, settingsPath)
+	if err != nil {
+		t.Fatal(err)
 	}
 	path = nextPath
 	m = start()
@@ -110,6 +145,12 @@ func TestInstalledCombatPersistentGame(t *testing.T) {
 	saved, err = p.Lookup(ctx, one.Token, input)
 	if err != nil || saved.ExecutionID != result.ExecutionID {
 		t.Fatal(saved, err)
+	}
+	if _, err := p.Execute(ctx, one.Token, platformInput("attack-next", a.ID, b.ID, principal.RecoveryEpoch), d.Revision); err == nil {
+		t.Fatal("updated addon ignored saved disabled state")
+	}
+	if err := settings.SetEnabled(ctx, m, true); err != nil {
+		t.Fatal(err)
 	}
 	second, err := p.Execute(ctx, one.Token, platformInput("attack-next", a.ID, b.ID, principal.RecoveryEpoch), d.Revision)
 	if err != nil || second.State != engine.RequestCommitted {
