@@ -111,6 +111,20 @@ func (h *Hub) RuntimeStatus() (enabled bool, reason string) {
 	return true, ""
 }
 
+// OwnsExecution prevents a request opened on a previous runtime from reaching
+// the replacement process. Commit still checks the original hub.
+func (h *Hub) OwnsExecution(r *pb.ExecuteActionRequest) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	a := h.attempts[r.GetContextHandle()]
+	if a == nil || !h.allowed(a.request.ActionId) {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !a.closed && a.failure == nil && a.ctx.Err() == nil && proto.Equal(a.request, r)
+}
+
 func (h *Hub) Stop() { h.mu.Lock(); defer h.mu.Unlock(); h.active = false }
 
 // SetEnabled serializes the durable setting change with final commits.

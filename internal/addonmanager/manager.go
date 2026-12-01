@@ -27,6 +27,8 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
+var errRegistration = errors.New("addon registration failed")
+
 type Manifest struct {
 	AddonID         string   `json:"addonId"`
 	Version         string   `json:"version"`
@@ -64,6 +66,10 @@ func StartWithPolicy(ctx context.Context, manifestPath string, policy execution.
 	if err != nil {
 		return nil, err
 	}
+	return startValidated(ctx, manifest, executable, policy)
+}
+
+func startValidated(ctx context.Context, manifest Manifest, executable string, policy execution.Policy) (_ *Manager, err error) {
 	dir, err := os.MkdirTemp("", "gp-")
 	if err != nil {
 		return nil, err
@@ -151,9 +157,9 @@ func StartWithPolicy(ctx context.Context, manifestPath string, policy execution.
 	defer ticker.Stop()
 	for {
 		probe, cancelProbe := context.WithTimeout(readyCtx, 100*time.Millisecond)
-		h, healthErr := healthpb.NewHealthClient(m.conn).Check(probe, &healthpb.HealthCheckRequest{Service: pb.AddonRuntime_ServiceDesc.ServiceName})
+		healthy := m.healthy(probe)
 		cancelProbe()
-		if healthErr == nil && h.Status == healthpb.HealthCheckResponse_SERVING {
+		if healthy {
 			break
 		}
 		select {
@@ -170,21 +176,26 @@ func StartWithPolicy(ctx context.Context, manifestPath string, policy execution.
 	}
 	d := m.Description
 	if d.AddonId != manifest.AddonID || d.AddonVersion != manifest.Version || d.ProtocolVersion != manifest.ProtocolVersion || !reflect.DeepEqual(d.ActionIds, manifest.Actions) {
-		return nil, errors.New("Describe does not match manifest")
+		return nil, fmt.Errorf("%w: Describe does not match manifest", errRegistration)
 	}
 	if m.hub != nil {
 		if !reflect.DeepEqual(d.RequestedCapabilities, manifest.Capabilities) {
-			return nil, errors.New("Describe requested capabilities mismatch")
+			return nil, fmt.Errorf("%w: Describe requested capabilities mismatch", errRegistration)
 		}
 		actions, err := registration.Compile(manifest.AddonID, manifest.Actions, manifest.Capabilities, d.Actions)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %v", errRegistration, err)
 		}
 		if err = m.hub.Register(actions); err != nil {
 			return nil, err
 		}
 	}
 	return m, nil
+}
+
+func (m *Manager) healthy(ctx context.Context) bool {
+	h, err := healthpb.NewHealthClient(m.conn).Check(ctx, &healthpb.HealthCheckRequest{Service: pb.AddonRuntime_ServiceDesc.ServiceName})
+	return err == nil && h.GetStatus() == healthpb.HealthCheckResponse_SERVING
 }
 
 func (m *Manager) OpenExecution(ctx context.Context, spec execution.Spec) (*execution.Attempt, error) {

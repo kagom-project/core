@@ -54,7 +54,7 @@ func (s *Settings) save(ctx context.Context, addonID string, enabled bool) error
 
 // Start loads the saved setting. Installing an addon alone does not enable it.
 func (s *Settings) Start(ctx context.Context, manifestPath string, granted []string) (*Manager, error) {
-	manifest, _, err := validateManifest(manifestPath)
+	manifest, executable, err := validateManifest(manifestPath)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +65,7 @@ func (s *Settings) Start(ctx context.Context, manifestPath string, granted []str
 	if manifest.ProtocolVersion != "2" {
 		return nil, errors.New("managed settings require protocol 2")
 	}
-	return StartWithPolicy(ctx, manifestPath, execution.Policy{Enabled: enabled, Granted: granted})
+	return startValidated(ctx, manifest, executable, execution.Policy{Enabled: enabled, Granted: granted})
 }
 
 // SetEnabled is called by the owning Core process after operator authorization.
