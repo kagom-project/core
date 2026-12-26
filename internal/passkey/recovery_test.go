@@ -366,3 +366,120 @@ func TestRestartDiscardsCoreOnlyRestoredSessions(t *testing.T) {
 		t.Fatal("old restored core session survived adapter restart")
 	}
 }
+func TestProviderFlowSlotsFollowCoreClientQuotaAndCancellation(t *testing.T) {
+	ctx := context.Background()
+	d := t.TempDir()
+	ids, e := identity.Open(ctx, filepath.Join(d, "core.db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer ids.Close()
+	a, e := Open(ctx, filepath.Join(d, "auth.db"), filepath.Join(d, "anchor", "live.json"), origin, ids, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer a.Close()
+	var current identity.LoginTicket
+	count := 0
+	for i := 0; i < 600; i++ {
+		v, e := ids.BeginLoginForClient(ctx, a.Issuer(), "203.0.113.1")
+		if e != nil {
+			continue
+		}
+		if _, e = a.AuthorizationURL(v); e != nil {
+			t.Fatal(e)
+		}
+		current = v
+		count++
+	}
+	if count != 8 || len(a.flows) != 8 {
+		t.Fatal("single source filled provider capacity")
+	}
+	b, e := ids.BeginLoginForClient(ctx, a.Issuer(), "203.0.113.2")
+	if e != nil {
+		t.Fatal("other client starved")
+	}
+	if _, e = a.AuthorizationURL(b); e != nil {
+		t.Fatal(e)
+	}
+	old := current
+	for i := 0; i < 600; i++ {
+		if e = ids.CancelLogin(ctx, current.State); e != nil {
+			t.Fatal(e)
+		}
+		a.CancelAuthorization(current.State)
+		current, e = ids.BeginLoginForClient(ctx, a.Issuer(), "203.0.113.1")
+		if e != nil {
+			t.Fatal(e)
+		}
+		if _, e = a.AuthorizationURL(current); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if len(a.flows) != 9 {
+		t.Fatal("cancel/recreate leaked provider flow")
+	}
+	req := httptest.NewRequest("GET", origin+"/passkey/", nil)
+	req.AddCookie(&http.Cookie{Name: a.loginCookie, Value: old.State})
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+	if w.Code != 403 {
+		t.Fatal("cancelled flow still accessible")
+	}
+	req = httptest.NewRequest("GET", origin+"/passkey/", nil)
+	req.AddCookie(&http.Cookie{Name: a.loginCookie, Value: b.State})
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatal("second client flow lost")
+	}
+}
+func TestPrototypeSignupCapacityDoesNotBlockExistingLoginOptions(t *testing.T) {
+	ctx := context.Background()
+	d := t.TempDir()
+	ids, e := identity.Open(ctx, filepath.Join(d, "core.db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer ids.Close()
+	a, e := Open(ctx, filepath.Join(d, "auth.db"), filepath.Join(d, "anchor", "live.json"), origin, ids, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer a.Close()
+	tx, e := a.db.BeginTx(ctx, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for i := 0; i < maxRegisteredAccounts; i++ {
+		s := secret(32)
+		if _, e = tx.Exec("INSERT INTO users(subject,account_id,name,credential,credential_id,recovery_hash) VALUES(?,?,?,?,?,?)", s, s, "capacity fixture", []byte("{}"), []byte(s), s); e != nil {
+			tx.Rollback()
+			t.Fatal(e)
+		}
+	}
+	if e = tx.Commit(); e != nil {
+		t.Fatal(e)
+	}
+	ticket, e := ids.BeginLoginForClient(ctx, a.Issuer(), "203.0.113.1")
+	if e != nil {
+		t.Fatal(e)
+	}
+	a.AuthorizationURL(ticket)
+	call := func(path string) int {
+		r := httptest.NewRequest("POST", origin+"/passkey/"+path, bytes.NewReader([]byte(`{"name":"fixture"}`)))
+		r.AddCookie(&http.Cookie{Name: a.loginCookie, Value: ticket.State})
+		r.Header.Set("Origin", origin)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Passkey-Intent", "1")
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, r)
+		return w.Code
+	}
+	if call("register/begin") != 503 {
+		t.Fatal("capacity did not stop enrollment before passkey prompt")
+	}
+	if call("login/begin") != 200 {
+		t.Fatal("signup cap denied existing login options")
+	}
+}

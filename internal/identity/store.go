@@ -88,11 +88,41 @@ INSERT INTO identity_metadata SELECT 1,1,1,lower(hex(randomblob(32))) WHERE NOT 
 CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,issuer TEXT NOT NULL,subject TEXT NOT NULL,auth_epoch TEXT NOT NULL,changed_serial INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('active','blocked')),hold_operation TEXT,UNIQUE(issuer,subject));
 CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id),auth_epoch TEXT NOT NULL,purpose TEXT NOT NULL CHECK(purpose IN ('player','owner')),created_at INTEGER NOT NULL,last_seen INTEGER NOT NULL,expires_at INTEGER NOT NULL,idle_seconds INTEGER NOT NULL,revoked INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS sessions_account ON sessions(account_id);
-CREATE TABLE IF NOT EXISTS login_attempts(state_hash TEXT PRIMARY KEY,issuer TEXT NOT NULL,created_serial INTEGER NOT NULL,expires_at INTEGER NOT NULL,consumed INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS login_attempts(state_hash TEXT PRIMARY KEY,issuer TEXT NOT NULL,created_serial INTEGER NOT NULL,expires_at INTEGER NOT NULL,consumed INTEGER NOT NULL DEFAULT 0,client_key TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS security_operations(id TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id),issuer TEXT NOT NULL,subject TEXT NOT NULL,kind TEXT NOT NULL,sequence INTEGER NOT NULL,status TEXT NOT NULL CHECK(status IN ('prepared','completed','cancelled')));
 CREATE TABLE IF NOT EXISTS actor_grants(actor_id TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id),epoch TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('pending','active','revoked')),create_request TEXT NOT NULL,actor_type TEXT NOT NULL,UNIQUE(account_id,create_request));`)
 		if err != nil {
 			return err
+		}
+		cols, e := tx.QueryContext(ctx, "PRAGMA table_info(login_attempts)")
+		if e != nil {
+			return e
+		}
+		hasClient := false
+		for cols.Next() {
+			var cid, notnull, pk int
+			var name, typ string
+			var defaultValue sql.NullString
+			if e = cols.Scan(&cid, &name, &typ, &notnull, &defaultValue, &pk); e != nil {
+				cols.Close()
+				return e
+			}
+			if name == "client_key" {
+				hasClient = true
+			}
+		}
+		e = cols.Err()
+		cols.Close()
+		if e != nil {
+			return e
+		}
+		if !hasClient {
+			if _, e = tx.ExecContext(ctx, "ALTER TABLE login_attempts ADD COLUMN client_key TEXT NOT NULL DEFAULT ''"); e != nil {
+				return e
+			}
+		}
+		if _, e = tx.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS login_attempts_client ON login_attempts(client_key,expires_at)"); e != nil {
+			return e
 		}
 		var version int
 		if err = tx.QueryRowContext(ctx, "SELECT schema_version FROM identity_metadata WHERE singleton=1").Scan(&version); err != nil {
@@ -134,6 +164,19 @@ func (s *Store) transact(ctx context.Context, f func(*sql.Tx) error) error {
 }
 
 func (s *Store) BeginLogin(ctx context.Context, issuer string) (LoginTicket, error) {
+	return s.beginLogin(ctx, issuer, "")
+}
+
+// BeginLoginForClient is invoked by the HTTP boundary with a trusted client
+// identifier (not request-supplied). Only its digest is persisted. The per-client
+// outstanding quota protects the global ticket budget from a single source.
+func (s *Store) BeginLoginForClient(ctx context.Context, issuer, client string) (LoginTicket, error) {
+	if client == "" || len(client) > 128 {
+		return LoginTicket{}, ErrUnauthenticated
+	}
+	return s.beginLogin(ctx, issuer, digest("client:"+client))
+}
+func (s *Store) beginLogin(ctx context.Context, issuer, clientKey string) (LoginTicket, error) {
 	u, err := url.Parse(issuer)
 	if err != nil || u.Scheme == "" || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || len(issuer) > 2048 {
 		return LoginTicket{}, ErrUnauthenticated
@@ -141,7 +184,7 @@ func (s *Store) BeginLogin(ctx context.Context, issuer string) (LoginTicket, err
 	t := ticket(secret())
 	err = s.transact(ctx, func(tx *sql.Tx) error {
 		// Expired challenges carry no execution/result history and can be removed.
-		if _, err := tx.ExecContext(ctx, "DELETE FROM login_attempts WHERE expires_at<=?", s.now().Unix()); err != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM login_attempts WHERE expires_at<=? OR consumed=1", s.now().Unix()); err != nil {
 			return err
 		}
 		var count int
@@ -151,10 +194,27 @@ func (s *Store) BeginLogin(ctx context.Context, issuer string) (LoginTicket, err
 		if count >= 1024 {
 			return ErrPending
 		}
-		_, err := tx.ExecContext(ctx, "INSERT INTO login_attempts SELECT ?,?,security_serial,?,0 FROM identity_metadata WHERE singleton=1", digest(t.State), issuer, s.now().Add(5*time.Minute).Unix())
+		if clientKey != "" {
+			if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM login_attempts WHERE client_key=?", clientKey).Scan(&count); err != nil {
+				return err
+			}
+			if count >= 8 {
+				return ErrPending
+			}
+		}
+		_, err := tx.ExecContext(ctx, "INSERT INTO login_attempts(state_hash,issuer,created_serial,expires_at,consumed,client_key) SELECT ?,?,security_serial,?,0,? FROM identity_metadata WHERE singleton=1", digest(t.State), issuer, s.now().Add(5*time.Minute).Unix(), clientKey)
 		return err
 	})
 	return t, err
+}
+func (s *Store) CancelLogin(ctx context.Context, state string) error {
+	if len(state) != 52 {
+		return ErrUnauthenticated
+	}
+	return s.transact(ctx, func(tx *sql.Tx) error {
+		_, e := tx.ExecContext(ctx, "DELETE FROM login_attempts WHERE state_hash=?", digest(state))
+		return e
+	})
 }
 
 // LoginContext is used by the OIDC callback after matching its browser cookie.

@@ -45,6 +45,7 @@ func (u User) WebAuthnCredentials() []wa.Credential {
 
 type flow struct {
 	mu           sync.Mutex
+	cancelled    bool
 	count        int
 	ticket       identity.LoginTicket
 	expiry       time.Time
@@ -66,6 +67,10 @@ type Adapter struct {
 	origin, host, issuer, loginCookie string
 	flows                             map[string]*flow
 }
+
+// Early test-release cap; registration is bounded before provisioning an ID.
+// Existing authentication/recovery does not depend on available signup slots.
+const maxRegisteredAccounts = 1000
 
 func secret(n int) string {
 	b := make([]byte, n)
@@ -180,12 +185,26 @@ func (a *Adapter) Exchange(ctx context.Context, code string, t identity.LoginTic
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f == nil || time.Now().After(f.expiry) || f.ticket != t || !equal(f.authorized, hash(code)) || f.user.Subject == "" {
+	if f == nil || f.cancelled || time.Now().After(f.expiry) || f.ticket != t || !equal(f.authorized, hash(code)) || f.user.Subject == "" {
 		return identity.Verified{}, identity.ErrUnauthenticated
 	}
 	a.removeFlow(t.State, f)
 	f.authorized = ""
 	return identity.Verified{Issuer: a.issuer, Subject: f.user.Subject, Nonce: t.Nonce, AuthTime: time.Now()}, nil
+}
+func (a *Adapter) CancelAuthorization(state string) {
+	a.mu.Lock()
+	f := a.flows[state]
+	if f != nil {
+		delete(a.flows, state)
+	}
+	a.mu.Unlock()
+	if f != nil {
+		f.mu.Lock()
+		f.cancelled = true
+		f.authorized = ""
+		f.mu.Unlock()
+	}
 }
 func (a *Adapter) get(ctx context.Context, col, value string) (User, error) {
 	// Column is chosen by trusted code, not input.
@@ -272,7 +291,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f == nil || time.Now().After(f.expiry) {
+	if f == nil || f.cancelled || time.Now().After(f.expiry) {
 		fail(w, 403)
 		return
 	}
@@ -303,6 +322,13 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/passkey/register/begin", "/passkey/recover/begin":
+		if r.URL.Path == "/passkey/register/begin" {
+			var count int
+			if e = a.db.QueryRowContext(r.Context(), "SELECT count(*) FROM users").Scan(&count); e != nil || count >= maxRegisteredAccounts {
+				fail(w, 503)
+				return
+			}
+		}
 		var v struct{ Name, Recovery string }
 		d := json.NewDecoder(r.Body)
 		d.DisallowUnknownFields()
@@ -468,6 +494,13 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer a.securityMu.Unlock()
+		if kind == "register" {
+			var count int
+			if e = a.db.QueryRowContext(ctx, "SELECT count(*) FROM users").Scan(&count); e != nil || count >= maxRegisteredAccounts {
+				fail(w, 503)
+				return
+			}
+		}
 		account, e := a.ids.ReserveVerifiedAccount(ctx, a.issuer, f.user.Subject)
 		if e != nil || (kind == "recover" && account != f.user.Account) {
 			fail(w, 503)
