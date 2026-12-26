@@ -145,6 +145,26 @@ func NewConfigured(client Runtime, d Definition) (*Engine, error) {
 	e.definition = &d // no caller-owned maps or slices are retained.
 	return e, nil
 }
+
+// NewDevEncounter initializes a local memory-only encounter with HP carried
+// from a previous authoritative Core result. It is deliberately not a player
+// action, persistent store operation, or RuntimeDefinition bootstrap path.
+func NewDevEncounter(client Runtime, d Definition, playerHP, enemyHP combatconfig.Integer) (*Engine, error) {
+	if err := d.Validate(); err != nil {
+		return nil, err
+	}
+	m := d.EffectiveActorModel()
+	if d.DevAttackProfiles == nil || m.SourceType != m.TargetType || playerHP <= d.Health.Min || playerHP > d.Health.Max || enemyHP <= d.Health.Min || enemyHP > d.Health.Max {
+		return nil, ErrInvalid
+	}
+	actors := d.initialActors()
+	actors[0].Stats[d.Health.ID] = int64(playerHP)
+	actors[1].Stats[d.Health.ID] = int64(enemyHP)
+	e := New(client, actors)
+	d = cloneDefinition(d)
+	e.definition = &d
+	return e, nil
+}
 func attackSettings(d *Definition) (string, string, string, []byte) {
 	if d == nil {
 		return "en", "hp", "poc-1", []byte(`{}`)
