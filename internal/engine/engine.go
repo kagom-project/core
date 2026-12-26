@@ -362,6 +362,22 @@ func (e *Engine) Execute(ctx context.Context, r Request) (Result, error) {
 					if !ok || current < minValue || current > maxValue || current+a.Delta < minValue || actor.Version == math.MaxUint64 {
 						return ErrPlan
 					}
+					// For opt-in deterministic preview profiles, validate the whole
+					// expected adjustment, not merely its sign and bounds. Combat
+					// remains the planner and Core rejects a malformed plan.
+					if r.AttackProfile != "" {
+						profile, exists := evaluated.DevAttackProfiles.Get(r.AttackProfile)
+						if !exists {
+							return ErrPlan
+						}
+						expected := int64(profile.Cost)
+						if a.ActorId == r.TargetID {
+							expected = min(int64(profile.Damage), current-minValue)
+						}
+						if a.Delta != -expected {
+							return ErrPlan
+						}
+					}
 					actor.Stats[a.StatId] = current + a.Delta
 					next[a.ActorId] = actor
 				}

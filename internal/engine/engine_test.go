@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"os"
 	"reflect"
 	"sync"
 	"testing"
@@ -234,4 +235,33 @@ func readCounts(t *testing.T, e *Engine) Counts {
 		t.Fatal(err)
 	}
 	return counts
+}
+
+func TestDevAttackProfileRejectsWrongCostAndDamage(t *testing.T) {
+	file, err := os.Open("../../../examples/duel.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	d, err := LoadDefinition(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]int64{{-2, -6}, {-3, -5}, {-3, -7}} {
+		e, err := NewConfigured(runtimeFunc(func(context.Context, *pb.ExecuteActionRequest) (*pb.ExecuteActionResponse, error) {
+			return &pb.ExecuteActionResponse{Result: &pb.ExecuteActionResponse_Plan{Plan: &pb.EffectPlan{Outcome: "hit", Mutations: []*pb.Mutation{adjustment("actor-001", d.Energy.ID, pair[0]), adjustment("actor-002", d.Health.ID, pair[1])}}}}, nil
+		}), d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := request("attack")
+		r.AttackProfile = "heavy"
+		if _, err = e.Execute(context.Background(), r); !errors.Is(err, ErrPlan) {
+			t.Fatal(pair, err)
+		}
+		state := readState(t, e)
+		if state["actor-001"].Version != 1 || state["actor-002"].Stats[d.Health.ID] != 9 || state["actor-001"].Stats[d.Energy.ID] != 5 {
+			t.Fatal(state)
+		}
+	}
 }
