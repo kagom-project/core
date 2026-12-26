@@ -148,6 +148,9 @@ func TestPasskeyRealCryptoAndRecovery(t *testing.T) {
 			t.Fatal("bad result")
 		}
 		u, _ := url.Parse(v.Callback)
+		if _, e := a.Exchange(ctx, secret(32), ticket); e == nil {
+			t.Fatal("forged auth result accepted")
+		}
 		p, e := a.Exchange(ctx, u.Query().Get("code"), ticket)
 		if e != nil {
 			t.Fatal("valid proof rejected")
@@ -187,6 +190,39 @@ func TestPasskeyRealCryptoAndRecovery(t *testing.T) {
 	if second.AccountID != sa.AccountID {
 		t.Fatal("login changed account")
 	}
+	// Safari/WebKit's documented appid:false no-op is the only permitted
+	// unsolicited extension; every real cryptographic check must still run.
+	withExtension := func(raw []byte, ext map[string]any) []byte {
+		var response map[string]any
+		if json.Unmarshal(raw, &response) != nil {
+			t.Fatal("assertion fixture")
+		}
+		response["clientExtensionResults"] = ext
+		return jsonBytes(response)
+	}
+	webkitTicket := begin()
+	webkitOptions := send(webkitTicket, "login/begin", []byte("{}"), origin, 200)
+	webkitSession, _ := finish(webkitTicket, send(webkitTicket, "login/finish", withExtension(va.answer(t, webkitOptions, false, true, origin), map[string]any{"appid": false}), origin, 200))
+	if webkitSession.AccountID != sa.AccountID {
+		t.Fatal("WebKit no-op changed account")
+	}
+	for _, ext := range []map[string]any{{"appid": true}, {"appid": nil}, {"appid": false, "remoteClientDataJSON": false}, {"other": false}} {
+		key := begin()
+		o := send(key, "login/begin", []byte("{}"), origin, 200)
+		send(key, "login/finish", withExtension(va.answer(t, o, false, true, origin), ext), origin, 403)
+	}
+	key := begin()
+	o := send(key, "login/begin", []byte("{}"), origin, 200)
+	send(key, "login/finish", withExtension(va.answer(t, o, false, false, origin), map[string]any{"appid": false}), origin, 403)
+	key = begin()
+	o = send(key, "login/begin", []byte("{}"), origin, 200)
+	send(key, "login/finish", withExtension(va.answer(t, o, false, true, "https://foreign.test"), map[string]any{"appid": false}), origin, 403)
+	wrongSigner := newVirtual(t)
+	wrongSigner.handle = va.handle
+	wrongSigner.id = va.id
+	key = begin()
+	o = send(key, "login/begin", []byte("{}"), origin, 200)
+	send(key, "login/finish", withExtension(wrongSigner.answer(t, o, false, true, origin), map[string]any{"appid": false}), origin, 403)
 	// Wrong Origin/UV/challenge and foreign credential rejected, no token minted.
 	ticket := begin()
 	send(ticket, "login/begin", []byte("{}"), "https://foreign.test", 403)
@@ -245,6 +281,9 @@ func TestPasskeyRealCryptoAndRecovery(t *testing.T) {
 	}
 	if _, e = ids.Resolve(ctx, second.Token); e == nil {
 		t.Fatal("second old session survived")
+	}
+	if _, e = ids.Resolve(ctx, webkitSession.Token); e == nil {
+		t.Fatal("old WebKit session survived")
 	}
 	if _, e = ids.Resolve(ctx, sb.Token); e != nil {
 		t.Fatal("other account revoked")

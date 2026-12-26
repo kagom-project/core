@@ -294,11 +294,27 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		if kind == "login" {
 			var u User
-			cred, e := a.auth.FinishDiscoverableLogin(func(rawID, handle []byte) (wa.User, error) {
+			parsed, e := protocol.ParseCredentialRequestResponseBody(r.Body)
+			if e != nil {
+				fail(w, 403)
+				return
+			}
+			// WebKit has been observed returning appid:false without requesting
+			// it. Only this one no-op client boolean (on an assertion, no
+			// requested extensions, no other outputs) may be normalized away.
+			// W3C AppID false means the ordinary RP ID remains authoritative.
+			// Leave all signed client/authenticator data untouched and retain
+			// the upstream strict policy for every other output.
+			outputs := &parsed.ClientExtensionResults
+			present := outputs.Present()
+			if len(s.Extensions.Requested) == 0 && len(present) == 1 && present[0] == "appid" && outputs.AppID != nil && !*outputs.AppID {
+				outputs.AppID = nil
+			}
+			cred, e := a.auth.ValidateDiscoverableLogin(func(rawID, handle []byte) (wa.User, error) {
 				var err error
 				u, err = a.get(ctx, "subject", hex.EncodeToString(handle))
 				return u, err
-			}, s, r)
+			}, s, parsed)
 			if e != nil || cred.Authenticator.CloneWarning {
 				fail(w, 403)
 				return
