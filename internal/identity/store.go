@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -176,6 +175,55 @@ func (s *Store) LoginContext(ctx context.Context, state string) (LoginTicket, er
 	return ticket(state), err
 }
 
+// ReserveVerifiedAccount is used only by trusted authentication adapters after
+// a verified enrollment or recovery ceremony. It issues no session, actor or
+// game permission. Reserving before the initial callback permits revocation and
+// fencing even when that callback did not complete.
+func (s *Store) ReserveVerifiedAccount(ctx context.Context, issuer, subject string) (string, error) {
+	if issuer == "" || len(issuer) > 2048 || subject == "" || len(subject) > 256 {
+		return "", ErrForbidden
+	}
+	var id string
+	err := s.transact(ctx, func(tx *sql.Tx) error {
+		var state string
+		e := tx.QueryRowContext(ctx, "SELECT id,state FROM accounts WHERE issuer=? AND subject=?", issuer, subject).Scan(&id, &state)
+		if e == nil {
+			if state != "active" {
+				return ErrForbidden
+			}
+			return nil
+		}
+		if !errors.Is(e, sql.ErrNoRows) {
+			return e
+		}
+		id = "account-" + rand.Text()
+		_, e = tx.ExecContext(ctx, "INSERT INTO accounts(id,issuer,subject,auth_epoch,changed_serial,state) VALUES(?,?,?,'1',0,'active')", id, issuer, subject)
+		return e
+	})
+	return id, err
+}
+
+// VerifiedAccountID is an adapter-only reconciliation query, never a player API.
+func (s *Store) VerifiedAccountID(ctx context.Context, issuer, subject string) (string, error) {
+	var id string
+	e := s.db.QueryRowContext(ctx, "SELECT id FROM accounts WHERE issuer=? AND subject=?", issuer, subject).Scan(&id)
+	return id, e
+}
+
+// RevokeAllBrowserSessions is required when restarting an independently
+// anchored identity adapter. Previously persisted cookies/tickets are not
+// resurrected after any operational database restore. Security operation
+// journals and actor grants are never reset.
+func (s *Store) RevokeAllBrowserSessions(ctx context.Context) error {
+	return s.transact(ctx, func(tx *sql.Tx) error {
+		if _, e := tx.ExecContext(ctx, "UPDATE sessions SET revoked=1"); e != nil {
+			return e
+		}
+		_, e := tx.ExecContext(ctx, "UPDATE login_attempts SET consumed=1")
+		return e
+	})
+}
+
 // CompleteLogin accepts only a verified identity from a trusted server adapter.
 // It is not an HTTP endpoint accepting self-asserted issuer/subject claims.
 func (s *Store) CompleteLogin(ctx context.Context, state string, proof Verified) (Session, error) {
@@ -289,7 +337,12 @@ func bump(epoch string) (string, error) {
 // PrepareChange is a trusted auth-service adapter API, not a Player operation.
 // Its durable ACK is returned only after all prior sessions are revoked.
 func (s *Store) PrepareChange(ctx context.Context, id, issuer, subject, kind string, sequence int64) error {
-	if id == "" || len(id) > 128 || issuer == "" || subject == "" || sequence <= 0 || !strings.Contains("|passkey.add|passkey.remove|recovery.use|recovery.rotate|logout.all|account.stop|", "|"+kind+"|") {
+	switch kind {
+	case "passkey.add", "passkey.remove", "recovery.use", "recovery.rotate", "logout.all", "account.stop":
+	default:
+		return ErrConflict
+	}
+	if id == "" || len(id) > 128 || issuer == "" || subject == "" || sequence <= 0 {
 		return ErrConflict
 	}
 	return s.transact(ctx, func(tx *sql.Tx) error {

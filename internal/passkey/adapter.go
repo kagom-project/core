@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"game-platform-poc/core/internal/identity"
@@ -25,8 +27,10 @@ import (
 )
 
 type User struct {
-	Subject, Name string
-	Credential    wa.Credential
+	Subject, Name, Account string
+	RecoveryHash           string
+	Credential             wa.Credential
+	Stored                 []byte
 }
 
 func (u User) WebAuthnID() []byte          { b, _ := hex.DecodeString(u.Subject); return b }
@@ -40,6 +44,8 @@ func (u User) WebAuthnCredentials() []wa.Credential {
 }
 
 type flow struct {
+	mu           sync.Mutex
+	count        int
 	ticket       identity.LoginTicket
 	expiry       time.Time
 	ceremony     *wa.SessionData
@@ -50,13 +56,15 @@ type flow struct {
 }
 type Adapter struct {
 	mu                                sync.Mutex
+	securityMu                        sync.Mutex
+	maintenance                       atomic.Bool
+	gate                              chan struct{}
+	anchorPath                        string
 	db                                *sql.DB
 	ids                               *identity.Store
 	auth                              *wa.WebAuthn
 	origin, host, issuer, loginCookie string
 	flows                             map[string]*flow
-	window                            time.Time
-	count                             int
 }
 
 func secret(n int) string {
@@ -68,9 +76,9 @@ func secret(n int) string {
 }
 func hash(s string) string   { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
 func equal(a, b string) bool { return a != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
-func Open(ctx context.Context, dbPath, origin string, ids *identity.Store, allowLoopback bool) (*Adapter, error) {
+func Open(ctx context.Context, dbPath, anchorPath, origin string, ids *identity.Store, allowLoopback bool) (*Adapter, error) {
 	u, e := url.Parse(origin)
-	if e != nil || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil || ids == nil || dbPath == "" {
+	if e != nil || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil || ids == nil || dbPath == "" || anchorPath == "" {
 		return nil, errors.New("invalid passkey configuration")
 	}
 	secure := u.Scheme == "https"
@@ -81,6 +89,12 @@ func Open(ctx context.Context, dbPath, origin string, ids *identity.Store, allow
 	if e != nil {
 		return nil, e
 	}
+	_, dbStat := os.Stat(dbPath)
+	_, anchorStat := os.Stat(anchorPath)
+	newInstall := errors.Is(dbStat, os.ErrNotExist) && errors.Is(anchorStat, os.ErrNotExist)
+	if !newInstall && (dbStat != nil || anchorStat != nil) {
+		return nil, errors.New("credential database and independent anchor must both exist")
+	}
 	if e = os.MkdirAll(filepath.Dir(dbPath), 0700); e != nil {
 		return nil, e
 	}
@@ -89,8 +103,9 @@ func Open(ctx context.Context, dbPath, origin string, ids *identity.Store, allow
 		return nil, e
 	}
 	db.SetMaxOpenConns(1)
-	_, e = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS users(subject TEXT PRIMARY KEY,name TEXT NOT NULL,credential BLOB NOT NULL,credential_id BLOB NOT NULL UNIQUE,recovery_hash TEXT NOT NULL UNIQUE,recovery_op TEXT, recovery_seq INTEGER);
- CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);`)
+	_, e = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS users(subject TEXT PRIMARY KEY,account_id TEXT NOT NULL,name TEXT NOT NULL,credential BLOB NOT NULL,credential_id BLOB NOT NULL UNIQUE,recovery_hash TEXT NOT NULL UNIQUE,recovery_op TEXT, recovery_seq INTEGER,recovery_stage TEXT,recovery_kind TEXT);
+ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS recovery_history(operation TEXT PRIMARY KEY,subject TEXT NOT NULL,sequence INTEGER NOT NULL,status TEXT NOT NULL,kind TEXT NOT NULL);`)
 	if e != nil {
 		db.Close()
 		return nil, e
@@ -114,7 +129,27 @@ func Open(ctx context.Context, dbPath, origin string, ids *identity.Store, allow
 	if secure {
 		cookie = "__Host-game-login"
 	}
-	return &Adapter{db: db, ids: ids, auth: auth, origin: origin, host: u.Host, issuer: issuer, loginCookie: cookie, flows: map[string]*flow{}}, nil
+	a := &Adapter{db: db, anchorPath: anchorPath, gate: make(chan struct{}, 8), ids: ids, auth: auth, origin: origin, host: u.Host, issuer: issuer, loginCookie: cookie, flows: map[string]*flow{}}
+	if newInstall {
+		digest, e := a.digest(ctx)
+		if e != nil {
+			db.Close()
+			return nil, e
+		}
+		if e = a.writeAnchor(anchorState{Current: digest}); e != nil {
+			db.Close()
+			return nil, e
+		}
+	}
+	if e = a.reconcile(ctx); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if e = ids.RevokeAllBrowserSessions(ctx); e != nil {
+		db.Close()
+		return nil, e
+	}
+	return a, nil
 }
 func (a *Adapter) Close() error   { return a.db.Close() }
 func (a *Adapter) Issuer() string { return a.issuer }
@@ -123,8 +158,11 @@ func (a *Adapter) AuthorizationURL(t identity.LoginTicket) (string, error) {
 	defer a.mu.Unlock()
 	now := time.Now()
 	for key, f := range a.flows {
-		if now.After(f.expiry) {
-			delete(a.flows, key)
+		if f.mu.TryLock() {
+			if now.After(f.expiry) {
+				delete(a.flows, key)
+			}
+			f.mu.Unlock()
 		}
 	}
 	if len(a.flows) >= 512 || len(t.State) != 52 || t.Nonce == "" {
@@ -135,12 +173,18 @@ func (a *Adapter) AuthorizationURL(t identity.LoginTicket) (string, error) {
 }
 func (a *Adapter) Exchange(ctx context.Context, code string, t identity.LoginTicket) (identity.Verified, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	f := a.flows[t.State]
+	a.mu.Unlock()
+	if f == nil || a.maintenance.Load() {
+		return identity.Verified{}, identity.ErrUnauthenticated
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f == nil || time.Now().After(f.expiry) || f.ticket != t || !equal(f.authorized, hash(code)) || f.user.Subject == "" {
 		return identity.Verified{}, identity.ErrUnauthenticated
 	}
-	delete(a.flows, t.State)
+	a.removeFlow(t.State, f)
+	f.authorized = ""
 	return identity.Verified{Issuer: a.issuer, Subject: f.user.Subject, Nonce: t.Nonce, AuthTime: time.Now()}, nil
 }
 func (a *Adapter) get(ctx context.Context, col, value string) (User, error) {
@@ -148,23 +192,19 @@ func (a *Adapter) get(ctx context.Context, col, value string) (User, error) {
 	var u User
 	var b []byte
 	var op sql.NullString
-	e := a.db.QueryRowContext(ctx, "SELECT subject,name,credential,recovery_op FROM users WHERE "+col+"=?", value).Scan(&u.Subject, &u.Name, &b, &op)
+	e := a.db.QueryRowContext(ctx, "SELECT subject,account_id,name,recovery_hash,credential,recovery_op FROM users WHERE "+col+"=?", value).Scan(&u.Subject, &u.Account, &u.Name, &u.RecoveryHash, &b, &op)
 	if e != nil || op.Valid || json.Unmarshal(b, &u.Credential) != nil {
 		return User{}, identity.ErrUnauthenticated
 	}
+	u.Stored = b
 	return u, nil
 }
-func (a *Adapter) allow() bool {
-	now := time.Now()
-	if now.Sub(a.window) > time.Minute {
-		a.window = now
-		a.count = 0
+func (a *Adapter) removeFlow(state string, f *flow) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.flows[state] == f {
+		delete(a.flows, state)
 	}
-	if a.count >= 120 {
-		return false
-	}
-	a.count++
-	return true
 }
 func (a *Adapter) authorize(f *flow, u User) string {
 	code := secret(32)
@@ -175,6 +215,10 @@ func (a *Adapter) authorize(f *flow, u User) string {
 }
 func (a *Adapter) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if a.maintenance.Load() {
+			fail(w, 503)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/passkey/") {
 			a.ServeHTTP(w, r)
 			return
@@ -207,8 +251,27 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	f := a.flows[c.Value]
+	a.mu.Unlock()
+	if f == nil || a.maintenance.Load() {
+		fail(w, 403)
+		return
+	}
+	// A slow or hostile request body is never read with any global or flow lock.
+	if r.Method == "POST" {
+		if r.Header.Get("Origin") != a.origin || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("X-Passkey-Intent") != "1" {
+			fail(w, 403)
+			return
+		}
+		body, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 64*1024))
+		if e != nil {
+			fail(w, 413)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f == nil || time.Now().After(f.expiry) {
 		fail(w, 403)
 		return
@@ -222,11 +285,18 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403)
 		return
 	}
-	if !a.allow() {
+	if f.count >= 20 {
 		fail(w, 429)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+	f.count++
+	select {
+	case a.gate <- struct{}{}:
+		defer func() { <-a.gate }()
+	default:
+		fail(w, 429)
+		return
+	}
 	if f.authorized != "" {
 		fail(w, 409)
 		return
@@ -273,17 +343,17 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.user = u
 		f.expiry = time.Now().Add(3 * time.Minute)
 		result(w, opt)
-	case "/passkey/login/begin":
+	case "/passkey/login/begin", "/passkey/rotate/begin":
 		opt, s, e := a.auth.BeginDiscoverableLogin(wa.WithUserVerification(protocol.VerificationRequired))
 		if e != nil {
 			fail(w, 400)
 			return
 		}
-		f.kind = "login"
+		f.kind = strings.Split(r.URL.Path, "/")[2]
 		f.ceremony = s
 		f.expiry = time.Now().Add(3 * time.Minute)
 		result(w, opt)
-	case "/passkey/register/finish", "/passkey/recover/finish", "/passkey/login/finish":
+	case "/passkey/register/finish", "/passkey/recover/finish", "/passkey/login/finish", "/passkey/rotate/finish":
 		kind := strings.Split(r.URL.Path, "/")[2]
 		if f.ceremony == nil || f.kind != kind {
 			fail(w, 409)
@@ -292,7 +362,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s := *f.ceremony
 		f.ceremony = nil // Consume even on malformed, rejected or replayed responses.
 		ctx := r.Context()
-		if kind == "login" {
+		if kind == "login" || kind == "rotate" {
 			var u User
 			parsed, e := protocol.ParseCredentialRequestResponseBody(r.Body)
 			if e != nil {
@@ -324,8 +394,54 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				fail(w, 500)
 				return
 			}
-			if _, e = a.db.ExecContext(ctx, "UPDATE users SET credential=? WHERE subject=? AND recovery_op IS NULL", b, u.Subject); e != nil {
+			if kind == "rotate" {
+				if !a.securityMu.TryLock() {
+					fail(w, 429)
+					return
+				}
+				defer a.securityMu.Unlock()
+				recovery := secret(32)
+				h := hash(recovery)
+				op := secret(32)
+				seq := time.Now().UnixNano()
+				if e = a.claimRotate(ctx, u, op, seq); e != nil {
+					a.afterFailure()
+					fail(w, 409)
+					return
+				}
+				if e = a.ids.PrepareChange(ctx, op, a.issuer, u.Subject, "recovery.rotate", seq); e != nil {
+					a.afterFailure()
+					fail(w, 503)
+					return
+				}
+				next := credentialRecord{Subject: u.Subject, Account: u.Account, Name: u.Name, RecoveryHash: h, CredentialID: cred.ID, PublicKey: cred.PublicKey}
+				if e = a.beginAnchor(ctx, op, "rotate", next); e != nil {
+					a.afterFailure()
+					fail(w, 503)
+					return
+				}
+				if e = a.mutateRecovery(ctx, u, op, seq, "recovery.rotate", *cred, b, h); e != nil {
+					a.afterFailure()
+					fail(w, 503)
+					return
+				}
+				if e = a.reconcile(ctx); e != nil {
+					a.afterFailure()
+					fail(w, 503)
+					return
+				}
+				a.removeFlow(c.Value, f)
+				result(w, map[string]string{"recovery": recovery, "callback": "/"})
+				return
+			}
+			updated, e := a.db.ExecContext(ctx, "UPDATE users SET credential=? WHERE subject=? AND credential_id=? AND credential=? AND recovery_op IS NULL", b, u.Subject, cred.ID, u.Stored)
+			if e != nil {
 				fail(w, 500)
+				return
+			}
+			n, _ := updated.RowsAffected()
+			if n != 1 {
+				fail(w, 409)
 				return
 			}
 			result(w, map[string]string{"callback": a.authorize(f, u)})
@@ -347,9 +463,33 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		recovery := secret(32)
 		h := hash(recovery)
+		if !a.securityMu.TryLock() {
+			fail(w, 429)
+			return
+		}
+		defer a.securityMu.Unlock()
+		account, e := a.ids.ReserveVerifiedAccount(ctx, a.issuer, f.user.Subject)
+		if e != nil || (kind == "recover" && account != f.user.Account) {
+			fail(w, 503)
+			return
+		}
+		f.user.Account = account
+		next := credentialRecord{Subject: f.user.Subject, Account: account, Name: f.user.Name, RecoveryHash: h, CredentialID: cred.ID, PublicKey: cred.PublicKey}
+		op := secret(32)
 		if kind == "register" {
-			if _, e = a.db.ExecContext(ctx, "INSERT INTO users(subject,name,credential,credential_id,recovery_hash) VALUES(?,?,?,?,?)", f.user.Subject, f.user.Name, b, cred.ID, h); e != nil {
+			if e = a.beginAnchor(ctx, op, "register", next); e != nil {
+				a.afterFailure()
+				fail(w, 503)
+				return
+			}
+			if _, e = a.db.ExecContext(ctx, "INSERT INTO users(subject,account_id,name,credential,credential_id,recovery_hash) VALUES(?,?,?,?,?,?)", f.user.Subject, account, f.user.Name, b, cred.ID, h); e != nil {
+				a.afterFailure()
 				fail(w, 409)
+				return
+			}
+			if e = a.reconcile(ctx); e != nil {
+				a.afterFailure()
+				fail(w, 503)
 				return
 			}
 			result(w, map[string]string{"recovery": recovery, "callback": a.authorize(f, f.user)})
@@ -357,46 +497,33 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// An actual valid new WebAuthn credential and proof of the old recovery
 		// secret precede the durable Core hold. Recovery is fail-closed on ambiguity.
-		op := secret(32)
 		seq := time.Now().UnixNano()
-		tx, e := a.db.BeginTx(ctx, nil)
-		if e != nil {
-			fail(w, 500)
-			return
-		}
-		change, e := tx.ExecContext(ctx, "UPDATE users SET recovery_op=?,recovery_seq=? WHERE subject=? AND recovery_hash=? AND recovery_op IS NULL", op, seq, f.user.Subject, f.recoveryHash)
-		if e != nil {
-			tx.Rollback()
-			fail(w, 409)
-			return
-		}
-		n, _ := change.RowsAffected()
-		if n != 1 {
-			tx.Rollback()
+		if e = a.claimRecovery(ctx, f.user.Subject, f.recoveryHash, op, seq); e != nil {
+			a.afterFailure()
 			fail(w, 403)
 			return
 		}
-		if e = tx.Commit(); e != nil {
-			fail(w, 500)
-			return
-		}
 		if e = a.ids.PrepareChange(ctx, op, a.issuer, f.user.Subject, "recovery.use", seq); e != nil {
+			a.afterFailure()
 			fail(w, 503)
 			return
 		}
-		if _, e = a.db.ExecContext(ctx, "UPDATE users SET credential=?,credential_id=?,recovery_hash=? WHERE subject=? AND recovery_op=?", b, cred.ID, h, f.user.Subject, op); e != nil {
+		if e = a.beginAnchor(ctx, op, "recover", next); e != nil {
+			a.afterFailure()
 			fail(w, 503)
 			return
 		}
-		if e = a.ids.FinishChange(ctx, op, a.issuer, f.user.Subject, false); e != nil {
+		if e = a.mutateRecovery(ctx, f.user, op, seq, "recovery.use", *cred, b, h); e != nil {
+			a.afterFailure()
 			fail(w, 503)
 			return
 		}
-		if _, e = a.db.ExecContext(ctx, "UPDATE users SET recovery_op=NULL,recovery_seq=NULL WHERE subject=? AND recovery_op=?", f.user.Subject, op); e != nil {
+		if e = a.reconcile(ctx); e != nil {
+			a.afterFailure()
 			fail(w, 503)
 			return
 		}
-		delete(a.flows, c.Value) // Start a fresh Core login ticket after epoch change.
+		a.removeFlow(c.Value, f) // Start a fresh Core login ticket after epoch change.
 		result(w, map[string]string{"recovery": recovery, "callback": "/"})
 		return
 	default:

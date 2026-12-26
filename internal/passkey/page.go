@@ -4,6 +4,7 @@ const page = `<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="v
 <main><h1>パスキーで始める</h1><p>メールアドレスは不要。端末の生体認証やPINを使います。</p>
 <label>表示名 <input id="name" maxlength="50" autocomplete="nickname"></label>
 <button id="register">登録する</button><button id="login">パスキーでログイン</button>
+<details><summary>復旧コードを再発行する</summary><p>現在のパスキーで本人確認します。成功すると古い復旧コードとログインは無効になります。</p><button id="rotate">新しい復旧コードを発行</button></details>
 <hr><details><summary>パスキーを紛失した</summary><p>保存した復旧コードを使うと、新しいパスキーを登録し、古い鍵とログインを無効にします。鍵と復旧コードを両方失うと復旧できません。</p><label>復旧コード <input id="code" type="password" autocomplete="off"></label><button id="recover">復旧する</button></details>
 <p id="status" role="status"></p><section id="backup" hidden><h2>復旧コードを保存してください</h2><p>一度だけ表示します。誰にも教えず安全な場所に保管してください。</p><input id="backupCode" readonly><button id="continue">保存したので続ける</button></section>
 </main><script src="/passkey/app.js" defer></script></html>`
@@ -27,7 +28,7 @@ async function run(kind){
   data.challenge=bytes(data.challenge);
   if(data.user)data.user.id=bytes(data.user.id);
   for(const k of ["allowCredentials","excludeCredentials"])for(const c of data[k]||[])c.id=bytes(c.id);
-  const c=kind==="login"?await navigator.credentials.get({publicKey:data}):await navigator.credentials.create({publicKey:data});
+  const c=kind==="login"||kind==="rotate"?await navigator.credentials.get({publicKey:data}):await navigator.credentials.create({publicKey:data});
   if(!c)throw new Error("cancelled");
   const out=await send(kind+"/finish",serialize(c));
   $("code").value="";
@@ -35,4 +36,4 @@ async function run(kind){
   location.assign(out.callback);
  }catch(e){$("status").textContent="認証できませんでした。最初からやり直してください。";busy=false}
 }
-$("register").onclick=()=>run("register");$("login").onclick=()=>run("login");$("recover").onclick=()=>run("recover");`
+$("register").onclick=()=>run("register");$("login").onclick=()=>run("login");$("recover").onclick=()=>run("recover");$("rotate").onclick=()=>run("rotate");`

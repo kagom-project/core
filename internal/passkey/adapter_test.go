@@ -112,7 +112,7 @@ func TestPasskeyRealCryptoAndRecovery(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer ids.Close()
-	a, e := Open(ctx, filepath.Join(dir, "credentials.db"), origin, ids, false)
+	a, e := Open(ctx, filepath.Join(dir, "credentials.db"), filepath.Join(dir, "anchor", "credential.json"), origin, ids, false)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -304,14 +304,54 @@ func TestPasskeyRealCryptoAndRecovery(t *testing.T) {
 	if now.AccountID != sa.AccountID {
 		t.Fatal("recovery changed account identity")
 	}
+	// Lost backup-display recovery: fresh UV assertion under the new key,
+	// no need for the previously displayed secret or an ambient Core session.
+	rotateTicket := begin()
+	rotateOptions := send(rotateTicket, "rotate/begin", []byte("{}"), origin, 200)
+	send(rotateTicket, "rotate/finish", newKey.answer(t, rotateOptions, false, false, origin), origin, 403)
+	if _, e = a.get(ctx, "recovery_hash", hash(recovered.Recovery)); e != nil {
+		t.Fatal("failed reissue consumed valid backup")
+	}
+	if _, e = ids.Resolve(ctx, now.Token); e != nil {
+		t.Fatal("failed reissue revoked session")
+	}
+	rotate := func() string {
+		ticket := begin()
+		o := send(ticket, "rotate/begin", []byte("{}"), origin, 200)
+		var out struct{ Recovery string }
+		if json.Unmarshal(send(ticket, "rotate/finish", newKey.answer(t, o, false, true, origin), origin, 200), &out) != nil || len(out.Recovery) != 64 {
+			t.Fatal("reissue response absent")
+		}
+		return out.Recovery
+	}
+	firstRotated := rotate() // Simulate the response being lost on the client.
+	if _, e = ids.Resolve(ctx, now.Token); e == nil {
+		t.Fatal("rotation left old Core session alive")
+	}
+	if _, e = a.get(ctx, "recovery_hash", hash(recovered.Recovery)); e == nil {
+		t.Fatal("old recovery proof remained valid")
+	}
+	secondRotated := rotate()
+	if firstRotated == secondRotated {
+		t.Fatal("reissue did not rotate")
+	}
+	if _, e = a.get(ctx, "recovery_hash", hash(firstRotated)); e == nil {
+		t.Fatal("lost response code remained valid after reissue")
+	}
+	if _, e = ids.Resolve(ctx, sb.Token); e != nil {
+		t.Fatal("rotation affected another account")
+	}
+	if login(newKey).AccountID != sa.AccountID {
+		t.Fatal("reissue replaced account")
+	}
 	var stored string
-	if e = a.db.QueryRow("SELECT recovery_hash FROM users WHERE subject=?", hex.EncodeToString(newKey.handle)).Scan(&stored); e != nil || stored == recovered.Recovery || stored != hash(recovered.Recovery) {
+	if e = a.db.QueryRow("SELECT recovery_hash FROM users WHERE subject=?", hex.EncodeToString(newKey.handle)).Scan(&stored); e != nil || stored == secondRotated || stored != hash(secondRotated) {
 		t.Fatal("recovery proof not hashed")
 	}
 	if e = a.Close(); e != nil {
 		t.Fatal("close adapter")
 	}
-	a, e = Open(ctx, filepath.Join(dir, "credentials.db"), origin, ids, false)
+	a, e = Open(ctx, filepath.Join(dir, "credentials.db"), filepath.Join(dir, "anchor", "credential.json"), origin, ids, false)
 	if e != nil {
 		t.Fatal("reopen adapter")
 	}
@@ -319,7 +359,7 @@ func TestPasskeyRealCryptoAndRecovery(t *testing.T) {
 	if login(newKey).AccountID != sa.AccountID {
 		t.Fatal("credential persistence changed account")
 	}
-	invalidAdapter, e := Open(ctx, filepath.Join(dir, "credentials.db"), "https://another.example.test", ids, false)
+	invalidAdapter, e := Open(ctx, filepath.Join(dir, "credentials.db"), filepath.Join(dir, "anchor", "credential.json"), "https://another.example.test", ids, false)
 	if e == nil {
 		invalidAdapter.Close()
 		t.Fatal("credential database moved to another RP")
