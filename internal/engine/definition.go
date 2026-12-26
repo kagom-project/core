@@ -26,8 +26,10 @@ type DevAttackProfile struct {
 }
 
 type DevAttackProfiles struct {
-	Quick DevAttackProfile `json:"quick"`
-	Heavy DevAttackProfile `json:"heavy"`
+	Quick      DevAttackProfile `json:"quick"`
+	Heavy      DevAttackProfile `json:"heavy"`
+	EnemyQuick DevAttackProfile `json:"enemyQuick,omitempty"`
+	EnemyHeavy DevAttackProfile `json:"enemyHeavy,omitempty"`
 }
 
 // Get selects one of the two local duel attack profiles.
@@ -40,6 +42,10 @@ func (p *DevAttackProfiles) Get(name string) (DevAttackProfile, bool) {
 		return p.Quick, true
 	case "heavy":
 		return p.Heavy, true
+	case "enemy-quick":
+		return p.EnemyQuick, p.EnemyQuick.Cost > 0
+	case "enemy-heavy":
+		return p.EnemyHeavy, p.EnemyHeavy.Cost > 0
 	}
 	return DevAttackProfile{}, false
 }
@@ -108,7 +114,11 @@ func (d Definition) Validate() error {
 		if d.Runtime != nil {
 			return fmt.Errorf("invalid development action profiles")
 		}
-		for _, profile := range []DevAttackProfile{d.DevAttackProfiles.Quick, d.DevAttackProfiles.Heavy} {
+		profiles := []DevAttackProfile{d.DevAttackProfiles.Quick, d.DevAttackProfiles.Heavy}
+		if d.DevAttackProfiles.EnemyQuick != (DevAttackProfile{}) || d.DevAttackProfiles.EnemyHeavy != (DevAttackProfile{}) {
+			profiles = append(profiles, d.DevAttackProfiles.EnemyQuick, d.DevAttackProfiles.EnemyHeavy)
+		}
+		for _, profile := range profiles {
 			if profile.Cost <= 0 || profile.Damage <= 0 || int64(profile.Cost) > int64(d.Energy.Max)-int64(d.Energy.Min) {
 				return fmt.Errorf("invalid development action profile")
 			}
