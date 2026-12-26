@@ -38,6 +38,7 @@ type Request struct {
 	RequestID, Principal, ActorID, TargetID string
 	ExpectedVersions                        map[string]uint64
 	ExpectedRevision                        string `json:",omitempty"`
+	AttackProfile                           string `json:",omitempty"`
 }
 type Result struct {
 	RequestID, Outcome, Rejection string
@@ -164,6 +165,10 @@ func (e *Engine) Execute(ctx context.Context, r Request) (Result, error) {
 			return err
 		}
 		energyStat, healthStat, revision, rules = attackSettings(evaluated)
+		rules, err = devProfileRules(evaluated, r.AttackProfile, rules)
+		if err != nil {
+			return err
+		}
 		if r.ExpectedRevision != "" && r.ExpectedRevision != revision {
 			return ErrConflict
 		}
@@ -359,6 +364,10 @@ func (e *Engine) Execute(ctx context.Context, r Request) (Result, error) {
 					}
 					actor.Stats[a.StatId] = current + a.Delta
 					next[a.ActorId] = actor
+				}
+				// The configured local duel requires both actors to change together.
+				if r.AttackProfile != "" && len(next) != 2 {
+					return ErrPlan
 				}
 				for _, event := range plan.Events {
 					if event == nil || event.Type != "combat.attack" || len(event.PayloadJson) > 4096 || !json.Valid(event.PayloadJson) {

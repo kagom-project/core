@@ -16,7 +16,7 @@ func (e *Engine) DevRecover(ctx context.Context, r Request, replayOnly bool) (Re
 	if r.Principal != "actor-001" {
 		return Result{}, ErrUnauthorized
 	}
-	if r.ActorID != "actor-001" || r.TargetID != "actor-002" || r.RequestID == "" || len(r.RequestID) > 128 || r.ExpectedRevision == "" || len(r.ExpectedVersions) != 2 {
+	if r.ActorID != "actor-001" || r.TargetID != "actor-002" || r.RequestID == "" || len(r.RequestID) > 128 || r.ExpectedRevision == "" || r.AttackProfile != "" || len(r.ExpectedVersions) != 2 {
 		return Result{}, ErrInvalid
 	}
 	expected := map[string]uint64{}

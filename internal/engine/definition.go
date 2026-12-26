@@ -18,14 +18,41 @@ type StatConfig struct {
 
 // Definition is a deliberately small development configuration, not a
 // replacement for the complete Game Definition/Publish/ActorType design.
+// DevAttackProfile selects trusted cost/damage values for the local duel preview.
+// It is not a public Player action or a replacement for RuntimeDefinition.
+type DevAttackProfile struct {
+	Cost   combatconfig.Integer `json:"cost"`
+	Damage combatconfig.Integer `json:"damage"`
+}
+
+type DevAttackProfiles struct {
+	Quick DevAttackProfile `json:"quick"`
+	Heavy DevAttackProfile `json:"heavy"`
+}
+
+// Get selects one of the two local duel attack profiles.
+func (p *DevAttackProfiles) Get(name string) (DevAttackProfile, bool) {
+	if p == nil {
+		return DevAttackProfile{}, false
+	}
+	switch name {
+	case "quick":
+		return p.Quick, true
+	case "heavy":
+		return p.Heavy, true
+	}
+	return DevAttackProfile{}, false
+}
+
 type Definition struct {
-	Revision   string               `json:"revision"`
-	Energy     StatConfig           `json:"energy"`
-	Health     StatConfig           `json:"health"`
-	Cost       combatconfig.Integer `json:"cost"`
-	Damage     combatconfig.Integer `json:"damage"`
-	ActorModel *ActorModel          `json:"actorModel,omitempty"`
-	Runtime    *RuntimeDefinition   `json:"runtime,omitempty"`
+	Revision          string               `json:"revision"`
+	Energy            StatConfig           `json:"energy"`
+	Health            StatConfig           `json:"health"`
+	Cost              combatconfig.Integer `json:"cost"`
+	Damage            combatconfig.Integer `json:"damage"`
+	ActorModel        *ActorModel          `json:"actorModel,omitempty"`
+	Runtime           *RuntimeDefinition   `json:"runtime,omitempty"`
+	DevAttackProfiles *DevAttackProfiles   `json:"devAttackProfiles,omitempty"`
 }
 
 func LoadDefinition(r io.Reader) (Definition, error) {
@@ -77,6 +104,16 @@ func (d Definition) Validate() error {
 	if int64(d.Cost) > int64(d.Energy.Max)-int64(d.Energy.Min) {
 		return fmt.Errorf("cost exceeds resource range")
 	}
+	if d.DevAttackProfiles != nil {
+		if d.Runtime != nil {
+			return fmt.Errorf("invalid development action profiles")
+		}
+		for _, profile := range []DevAttackProfile{d.DevAttackProfiles.Quick, d.DevAttackProfiles.Heavy} {
+			if profile.Cost <= 0 || profile.Damage <= 0 || int64(profile.Cost) > int64(d.Energy.Max)-int64(d.Energy.Min) {
+				return fmt.Errorf("invalid development action profile")
+			}
+		}
+	}
 	if err := d.EffectiveActorModel().validate(d); err != nil {
 		return err
 	}
@@ -104,4 +141,22 @@ func attackSettings(d *Definition) (string, string, string, []byte) {
 	}
 	raw, _ := json.Marshal(d.rules())
 	return d.Energy.ID, d.Health.ID, d.Revision, raw
+}
+
+// devProfileRules selects a rule defined by the trusted local game definition.
+// No browser-supplied cost, damage, bindings, or EffectPlan is accepted.
+func devProfileRules(d *Definition, profile string, fallback []byte) ([]byte, error) {
+	if profile == "" {
+		return fallback, nil
+	}
+	if d == nil {
+		return nil, ErrInvalid
+	}
+	p, ok := d.DevAttackProfiles.Get(profile)
+	if !ok {
+		return nil, ErrInvalid
+	}
+	rules := d.rules()
+	rules.Cost, rules.Damage = p.Cost, p.Damage
+	return json.Marshal(rules)
 }

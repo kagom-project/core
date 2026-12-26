@@ -128,8 +128,10 @@ func validateActorBindings(tx stateTx, d Definition, source, target string) erro
 		}
 		return nil
 	}
-	// The memory demonstration has no dynamic actor creation API.
-	if source != "actor-001" || target != "actor-002" {
+	// The memory demonstration has only its two bootstrap actors. Resolve
+	// their declared types rather than assuming one permanently attacks.
+	bootstrapTypes := map[string]string{"actor-001": m.SourceType, "actor-002": m.TargetType}
+	if bootstrapTypes[source] != m.SourceType || bootstrapTypes[target] != m.TargetType {
 		return ErrInvalid
 	}
 	return nil
