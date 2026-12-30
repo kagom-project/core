@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"game-platform-poc/core/internal/engine"
+	"github.com/kagom-project/core/internal/engine"
 )
 
 func TestSQLiteCoreProcessRestarts(t *testing.T) {

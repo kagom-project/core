@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"game-platform-poc/core/internal/execution"
+	"github.com/kagom-project/core/internal/execution"
 	"math"
 	"time"
 
-	pb "game-platform-poc/protocol/gen/addonv1"
+	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 )

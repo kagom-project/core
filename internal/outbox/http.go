@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"game-platform-poc/core/internal/engine"
+	"github.com/kagom-project/core/internal/engine"
 )
 
 const maxEnvelopeBytes = 64 * 1024

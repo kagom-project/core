@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"game-platform-poc/core/internal/identity"
 	wa "github.com/go-webauthn/webauthn/webauthn"
+	"github.com/kagom-project/core/internal/identity"
 )
 
 // Benchmark only anchor/journal work on synthetic records; WebAuthn crypto/edge

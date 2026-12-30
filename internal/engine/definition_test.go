@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"game-platform-poc/protocol/combatconfig"
-	pb "game-platform-poc/protocol/gen/addonv1"
+	"github.com/kagom-project/addons-sdk/combatconfig"
+	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
 )
 
 const validDefinition = `{"revision":"test-1","energy":{"id":"game.stamina","min":"5","max":"100","initial":"30"},"health":{"id":"game.life","min":"10","max":"100","initial":"100"},"cost":"10","damage":"40"}`

@@ -7,7 +7,7 @@ import (
 	"log"
 	"os"
 
-	"game-platform-poc/core/internal/addonmanager"
+	"github.com/kagom-project/core/internal/addonmanager"
 )
 
 func main() {

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"game-platform-poc/protocol/combatconfig"
+	"github.com/kagom-project/addons-sdk/configjson"
 )
 
 func modeledDefinition(t *testing.T) Definition {
@@ -14,7 +14,7 @@ func modeledDefinition(t *testing.T) Definition {
 	d := persistentDefinition(t)
 	m := d.EffectiveActorModel()
 	m.Stats = append(m.Stats, StatDefinition{"game.score", "int64", -100, 100})
-	m.ActorTypes = append(m.ActorTypes, ActorTypeDefinition{"game.npc", []string{d.Health.ID, "game.score"}, map[string]combatconfig.Integer{d.Health.ID: d.Health.Initial, "game.score": 0}})
+	m.ActorTypes = append(m.ActorTypes, ActorTypeDefinition{"game.npc", []string{d.Health.ID, "game.score"}, map[string]configjson.Integer{d.Health.ID: d.Health.Initial, "game.score": 0}})
 	d.ActorModel = &m
 	if err := d.Validate(); err != nil {
 		t.Fatal(err)

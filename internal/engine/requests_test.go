@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"game-platform-poc/protocol/actioninput"
+	"github.com/kagom-project/addons-sdk/actioninput"
 )
 
 func playerSchema(defaultAmount string) InputSchema {

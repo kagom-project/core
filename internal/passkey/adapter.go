@@ -21,9 +21,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"game-platform-poc/core/internal/identity"
 	"github.com/go-webauthn/webauthn/protocol"
 	wa "github.com/go-webauthn/webauthn/webauthn"
+	"github.com/kagom-project/core/internal/identity"
 )
 
 type User struct {

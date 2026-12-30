@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"game-platform-poc/core/internal/addonmanager"
-	"game-platform-poc/core/internal/engine"
+	"github.com/kagom-project/core/internal/addonmanager"
+	"github.com/kagom-project/core/internal/engine"
 
-	"game-platform-poc/core/internal/identity"
+	"github.com/kagom-project/core/internal/identity"
 )
 
 func TestInstalledCombatPersistentGame(t *testing.T) {

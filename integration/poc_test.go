@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"game-platform-poc/core/internal/addonmanager"
-	"game-platform-poc/core/internal/engine"
+	"github.com/kagom-project/core/internal/addonmanager"
+	"github.com/kagom-project/core/internal/engine"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )

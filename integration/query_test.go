@@ -9,10 +9,10 @@ import (
 	"reflect"
 	"testing"
 
-	"game-platform-poc/core/internal/addonmanager"
-	"game-platform-poc/core/internal/engine"
-	"game-platform-poc/core/internal/execution"
-	pb "game-platform-poc/protocol/gen/addonv1"
+	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
+	"github.com/kagom-project/core/internal/addonmanager"
+	"github.com/kagom-project/core/internal/engine"
+	"github.com/kagom-project/core/internal/execution"
 	"google.golang.org/grpc"
 )
 
@@ -172,7 +172,7 @@ func typedManager(t *testing.T) *addonmanager.Manager {
 }
 func queryDefinition(t *testing.T, name string) engine.Definition {
 	t.Helper()
-	f, err := os.Open(filepath.Join(filepath.Dir(artifacts(t)), "examples", "combat-"+name+".json"))
+	f, err := os.Open(filepath.Join("..", "testdata", "combat-"+name+".json"))
 	if err != nil {
 		t.Fatal(err)
 	}

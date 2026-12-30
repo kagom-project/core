@@ -1,0 +1,22 @@
+{
+  "revision": "duel-preview-1",
+  "energy": {"id":"duel.en","min":"0","max":"5","initial":"5"},
+  "health": {"id":"duel.hp","min":"0","max":"9","initial":"9"},
+  "cost":"1",
+  "damage":"3",
+  "devAttackProfiles": {
+    "quick":{"cost":"1","damage":"3"},
+    "heavy":{"cost":"3","damage":"6"}
+  },
+  "actorModel": {
+    "sourceType":"duel.fighter",
+    "targetType":"duel.fighter",
+    "stats":[
+      {"id":"duel.en","type":"int64","min":"0","max":"5"},
+      {"id":"duel.hp","type":"int64","min":"0","max":"9"}
+    ],
+    "actorTypes":[
+      {"id":"duel.fighter","stats":["duel.en","duel.hp"],"initial":{"duel.en":"5","duel.hp":"9"}}
+    ]
+  }
+}

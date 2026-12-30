@@ -8,10 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"game-platform-poc/core/internal/execution"
-	"game-platform-poc/protocol/combatconfig"
-	"game-platform-poc/protocol/registration"
-	"game-platform-poc/protocol/runtimeauth"
+	"github.com/kagom-project/addons-sdk/configjson"
+	"github.com/kagom-project/addons-sdk/registration"
+	"github.com/kagom-project/addons-sdk/runtimeauth"
+	"github.com/kagom-project/core/internal/execution"
 	"net"
 	"os"
 	"os/exec"
@@ -21,7 +21,7 @@ import (
 	"strings"
 	"time"
 
-	pb "game-platform-poc/protocol/gen/addonv1"
+	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -266,7 +266,7 @@ func validateManifest(manifestPath string) (Manifest, string, error) {
 	legacyCapabilities := reflect.DeepEqual(manifest.Capabilities, []string{"stat.adjust:en", "stat.adjust:hp"})
 	configuredCapabilities := reflect.DeepEqual(manifest.Capabilities, []string{"stats.read", "stats.adjust"})
 	if manifest.ProtocolVersion == registration.RuntimeVersion {
-		if combatconfig.Decode(data, &manifest) != nil || combatconfig.Require(data, "addonId", "version", "protocolVersion", "os", "arch", "executable", "sha256", "actions", "capabilities") != nil || !configuredCapabilities {
+		if configjson.Decode(data, &manifest) != nil || configjson.Require(data, "addonId", "version", "protocolVersion", "os", "arch", "executable", "sha256", "actions", "capabilities") != nil || !configuredCapabilities {
 			return Manifest{}, "", errors.New("invalid typed manifest")
 		}
 	}

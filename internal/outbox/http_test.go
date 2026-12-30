@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"game-platform-poc/core/internal/engine"
+	"github.com/kagom-project/core/internal/engine"
 )
 
 const testToken = "test-only-token-0123456789abcdef0123456789"

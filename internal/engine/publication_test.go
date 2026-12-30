@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	pb "game-platform-poc/protocol/gen/addonv1"
+	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
 )
 
 func saveCandidate(t *testing.T, s *SQLiteStore, d Definition) Publication {

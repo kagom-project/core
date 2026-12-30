@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"game-platform-poc/core/internal/identity"
+	"github.com/kagom-project/core/internal/identity"
 )
 
 func TestRecoveryJournalCrashSeamsAndDatabaseRollback(t *testing.T) {

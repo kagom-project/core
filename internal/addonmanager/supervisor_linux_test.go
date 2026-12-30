@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"game-platform-poc/core/internal/engine"
-	"game-platform-poc/core/internal/execution"
-	"game-platform-poc/core/internal/identity"
-	pb "game-platform-poc/protocol/gen/addonv1"
+	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
+	"github.com/kagom-project/core/internal/engine"
+	"github.com/kagom-project/core/internal/execution"
+	"github.com/kagom-project/core/internal/identity"
 	"google.golang.org/grpc"
 )
 
@@ -72,7 +72,7 @@ func TestSupervisorRecoversCombatAndFencesOldAction(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	f, err := os.Open(filepath.Join(root, "examples", "player-sample.json"))
+	f, err := os.Open(filepath.Join("..", "..", "testdata", "player-sample.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

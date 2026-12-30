@@ -1,0 +1,11 @@
+/build/
+/dist/
+*.exe
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+.env
+.env.*
+go.work
+go.work.sum

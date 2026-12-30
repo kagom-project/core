@@ -6,7 +6,7 @@ import (
 	"io"
 	"regexp"
 
-	"game-platform-poc/protocol/combatconfig"
+	"github.com/kagom-project/addons-sdk/combatconfig"
 )
 
 type StatConfig struct {

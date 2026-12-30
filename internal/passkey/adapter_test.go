@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"game-platform-poc/core/internal/identity"
 	"github.com/fxamacker/cbor/v2"
+	"github.com/kagom-project/core/internal/identity"
 )
 
 const origin = "https://game.example.test"

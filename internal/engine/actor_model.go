@@ -5,19 +5,19 @@ import (
 	"fmt"
 	"regexp"
 
-	"game-platform-poc/protocol/combatconfig"
+	"github.com/kagom-project/addons-sdk/configjson"
 )
 
 type StatDefinition struct {
-	ID   string               `json:"id"`
-	Type string               `json:"type"`
-	Min  combatconfig.Integer `json:"min"`
-	Max  combatconfig.Integer `json:"max"`
+	ID   string             `json:"id"`
+	Type string             `json:"type"`
+	Min  configjson.Integer `json:"min"`
+	Max  configjson.Integer `json:"max"`
 }
 type ActorTypeDefinition struct {
-	ID      string                          `json:"id"`
-	Stats   []string                        `json:"stats"`
-	Initial map[string]combatconfig.Integer `json:"initial"`
+	ID      string                        `json:"id"`
+	Stats   []string                      `json:"stats"`
+	Initial map[string]configjson.Integer `json:"initial"`
 }
 
 // ActorModel is a development representation, not the final registration schema.
@@ -50,7 +50,7 @@ func cloneDefinition(d Definition) Definition {
 			t.Stats = values
 		}
 		if t.Initial != nil {
-			t.Initial = map[string]combatconfig.Integer{}
+			t.Initial = map[string]configjson.Integer{}
 			for id, value := range m.ActorTypes[i].Initial {
 				t.Initial[id] = value
 			}
@@ -70,8 +70,8 @@ func (d Definition) EffectiveActorModel() ActorModel {
 	return ActorModel{SourceType: "dev.source", TargetType: "dev.target", Stats: []StatDefinition{
 		{d.Energy.ID, "int64", d.Energy.Min, d.Energy.Max}, {d.Health.ID, "int64", d.Health.Min, d.Health.Max},
 	}, ActorTypes: []ActorTypeDefinition{
-		{"dev.source", []string{d.Energy.ID}, map[string]combatconfig.Integer{d.Energy.ID: d.Energy.Initial}},
-		{"dev.target", []string{d.Health.ID}, map[string]combatconfig.Integer{d.Health.ID: d.Health.Initial}},
+		{"dev.source", []string{d.Energy.ID}, map[string]configjson.Integer{d.Energy.ID: d.Energy.Initial}},
+		{"dev.target", []string{d.Health.ID}, map[string]configjson.Integer{d.Health.ID: d.Health.Initial}},
 	}}
 }
 func (m ActorModel) statDefinitions() map[string]StatDefinition {
@@ -142,7 +142,7 @@ func (m ActorModel) validate(d Definition) error {
 	return nil
 }
 func requireActorModel(raw json.RawMessage) error {
-	if err := combatconfig.Require(raw, "sourceType", "targetType", "stats", "actorTypes"); err != nil {
+	if err := configjson.Require(raw, "sourceType", "targetType", "stats", "actorTypes"); err != nil {
 		return err
 	}
 	var fields map[string]json.RawMessage
@@ -155,7 +155,7 @@ func requireActorModel(raw json.RawMessage) error {
 			return err
 		}
 		for _, entry := range entries {
-			if err := combatconfig.Require(entry, required...); err != nil {
+			if err := configjson.Require(entry, required...); err != nil {
 				return err
 			}
 		}

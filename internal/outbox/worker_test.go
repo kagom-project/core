@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"game-platform-poc/core/internal/engine"
-	pb "game-platform-poc/protocol/gen/addonv1"
+	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
+	"github.com/kagom-project/core/internal/engine"
 	"google.golang.org/grpc"
 )
 

@@ -1,0 +1,72 @@
+{
+  "revision": "demo-energy-1",
+  "energy": {
+    "id": "game.en",
+    "min": "0",
+    "max": "100",
+    "initial": "30"
+  },
+  "health": {
+    "id": "game.hp",
+    "min": "0",
+    "max": "100",
+    "initial": "100"
+  },
+  "cost": "10",
+  "damage": "40",
+  "actorModel": {
+    "sourceType": "game.player",
+    "targetType": "game.monster",
+    "stats": [
+      {
+        "id": "game.en",
+        "type": "int64",
+        "min": "0",
+        "max": "100"
+      },
+      {
+        "id": "game.hp",
+        "type": "int64",
+        "min": "0",
+        "max": "100"
+      },
+      {
+        "id": "game.mood",
+        "type": "int64",
+        "min": "-100",
+        "max": "100"
+      }
+    ],
+    "actorTypes": [
+      {
+        "id": "game.player",
+        "stats": [
+          "game.en"
+        ],
+        "initial": {
+          "game.en": "30"
+        }
+      },
+      {
+        "id": "game.monster",
+        "stats": [
+          "game.hp"
+        ],
+        "initial": {
+          "game.hp": "100"
+        }
+      },
+      {
+        "id": "game.npc",
+        "stats": [
+          "game.hp",
+          "game.mood"
+        ],
+        "initial": {
+          "game.hp": "100",
+          "game.mood": "-5"
+        }
+      }
+    ]
+  }
+}

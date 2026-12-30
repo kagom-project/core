@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"math"
 
-	pb "game-platform-poc/protocol/gen/addonv1"
+	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
 )
 
 // DevRecover is a trusted development-console operation, not a Player Action.

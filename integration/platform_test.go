@@ -10,13 +10,13 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"game-platform-poc/core/internal/engine"
-	"game-platform-poc/core/internal/identity"
+	"github.com/kagom-project/core/internal/engine"
+	"github.com/kagom-project/core/internal/identity"
 )
 
 func platformDefinition(t *testing.T) engine.Definition {
 	t.Helper()
-	f, err := os.Open(filepath.Join(filepath.Dir(artifacts(t)), "examples", "player-sample.json"))
+	f, err := os.Open(filepath.Join("..", "testdata", "player-sample.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

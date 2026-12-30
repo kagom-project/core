@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	pb "game-platform-poc/protocol/gen/addonv1"
+	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
 )
 
 func recoveryRequest(id, revision string, source, target uint64) Request {

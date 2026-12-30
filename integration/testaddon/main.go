@@ -4,13 +4,13 @@ package main
 import (
 	"context"
 	"flag"
-	"game-platform-poc/protocol/combatconfig"
-	"game-platform-poc/protocol/registration"
-	"game-platform-poc/protocol/runtimeauth"
+	"github.com/kagom-project/addons-sdk/combatconfig"
+	"github.com/kagom-project/addons-sdk/registration"
+	"github.com/kagom-project/addons-sdk/runtimeauth"
 	"net"
 	"os"
 
-	pb "game-platform-poc/protocol/gen/addonv1"
+	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"

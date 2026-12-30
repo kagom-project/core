@@ -1,0 +1,40 @@
+{
+  "revision": "player-sample-1",
+  "energy": {"id":"sample.en","min":"0","max":"100","initial":"30"},
+  "health": {"id":"sample.hp","min":"0","max":"100","initial":"100"},
+  "cost":"10",
+  "damage":"40",
+  "actorModel": {
+    "sourceType":"sample.fighter",
+    "targetType":"sample.fighter",
+    "stats":[
+      {"id":"sample.en","type":"int64","min":"0","max":"100"},
+      {"id":"sample.hp","type":"int64","min":"0","max":"100"}
+    ],
+    "actorTypes":[
+      {"id":"sample.fighter","stats":["sample.en","sample.hp"],"initial":{"sample.en":"30","sample.hp":"100"}}
+    ]
+  },
+  "runtime": {
+    "playerActorTypes":["sample.fighter"],
+    "actorPolicies": {
+      "sample.fighter":{"public":true,"publicStats":["sample.hp"],"ownerStats":["sample.en"]}
+    },
+    "actions": {
+      "combat.attack": {
+        "configId":"combat.attackRules",
+        "actorTypes":{"source":"sample.fighter","target":"sample.fighter"},
+        "statBindings":{"costStat":"sample.en","damageStat":"sample.hp"},
+        "rules":{"profile":"combat.rules.v1","energyStat":"sample.en","healthStat":"sample.hp","energyFloor":"0","healthFloor":"0","cost":"10","damage":"40"},
+        "outcomes":["hit"],
+        "rejections":["INSUFFICIENT_EN","TARGET_DEFEATED","TARGET_UNAVAILABLE"],
+        "events": {
+          "combat.attack": {
+            "schema":{"type":"object","properties":{"actorId":{"type":"string","x-gameType":"actor_ref"},"targetId":{"type":"string","x-gameType":"actor_ref"}},"required":["actorId","targetId"],"additionalProperties":false},
+            "actorFields":{"actorId":"source","targetId":"target"}
+          }
+        }
+      }
+    }
+  }
+}

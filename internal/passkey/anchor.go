@@ -10,8 +10,8 @@ import (
 	"sort"
 	"time"
 
-	"game-platform-poc/core/internal/identity"
 	wa "github.com/go-webauthn/webauthn/webauthn"
+	"github.com/kagom-project/core/internal/identity"
 )
 
 type credentialRecord struct {

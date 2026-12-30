@@ -12,8 +12,8 @@ import (
 	"syscall"
 	"time"
 
-	"game-platform-poc/core/internal/engine"
-	"game-platform-poc/core/internal/outbox"
+	"github.com/kagom-project/core/internal/engine"
+	"github.com/kagom-project/core/internal/outbox"
 )
 
 func main() {

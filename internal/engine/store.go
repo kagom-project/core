@@ -4,7 +4,7 @@ import (
 	"context"
 	"sync"
 
-	pb "game-platform-poc/protocol/gen/addonv1"
+	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
 )
 
 type Counts struct{ Results, Mutations, Outbox int }

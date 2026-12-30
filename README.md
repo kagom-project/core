@@ -1,0 +1,42 @@
+<img src="brand/icon.jpg" alt="Kagom Core" width="144" align="right" />
+
+# Kagom Core
+
+[日本語](README.ja.md) · [Agent guide](AGENTS.md)
+
+Authoritative Go runtime for browser-game state, identity, persistence, and independent addon execution. Core alone validates and commits the effects of an action.
+
+## Repository layout
+
+- `internal/engine`: actor state, request idempotency, effect validation, SQLite and publication.
+- `internal/addonmanager`, `internal/execution`: isolated addon admission, runtime and fencing.
+- `internal/identity`, `internal/passkey`, `internal/outbox`: identity and delivery components.
+- `cmd/core`, `cmd/addon-install`, `cmd/outbox-worker`, `cmd/http-receiver`: existing development tools.
+- `testdata`: synthetic protocol test fixtures only.
+
+## Development
+
+Use Go 1.26 or later. Build independently with `GOWORK=off`; a local go.work may be used for editing multiple checkouts.
+
+```sh
+export GOWORK=off
+go test ./...
+go vet ./...
+go build ./cmd/...
+```
+
+## Scope and compatibility
+
+Core depends on the SDK, not on official addon Go packages. The current Definition and command-line demonstration still contain transitional combat compatibility. The private game, its browser views, artwork and maintenance UI are deliberately excluded. A general public game API, a clean generic definition model and Studio are subsequent work; this is not a complete standalone player server.
+
+Pre-release development; the public source does not imply a license grant. A project license has not yet been selected.
+
+## Real-process integration (Linux amd64)
+
+With Go, zip and sha256sum available, run:
+
+```sh
+sh scripts/verify-integration.sh
+```
+
+The script independently resolves the pinned official Combat module (v0.1.0-alpha.1), builds synthetic test packages in a temporary directory, and verifies real UDS/gRPC action handling, persistence, installation, upgrades and recovery. Use KAGOM_COMBAT_SOURCE only to test an explicit local checkout. No private game files or live database are needed.

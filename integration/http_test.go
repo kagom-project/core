@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"game-platform-poc/core/internal/engine"
-	"game-platform-poc/core/internal/outbox"
+	"github.com/kagom-project/core/internal/engine"
+	"github.com/kagom-project/core/internal/outbox"
 )
 
 func startReceiver(t *testing.T, binary, inbox, token string) string {

@@ -1,0 +1,7 @@
+{
+  "revision": "demo-stamina-1",
+  "energy": {"id": "game.stamina", "min": "0", "max": "200", "initial": "80"},
+  "health": {"id": "game.vitality", "min": "0", "max": "250", "initial": "200"},
+  "cost": "15",
+  "damage": "25"
+}

@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 
-	"game-platform-poc/core/internal/execution"
+	"github.com/kagom-project/core/internal/execution"
 	_ "modernc.org/sqlite"
 )
 

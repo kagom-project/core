@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	pb "game-platform-poc/protocol/gen/addonv1"
+	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -238,7 +238,7 @@ func readCounts(t *testing.T, e *Engine) Counts {
 }
 
 func TestDevAttackProfileRejectsWrongCostAndDamage(t *testing.T) {
-	file, err := os.Open("../../../examples/duel.json")
+	file, err := os.Open("../../testdata/duel.json")
 	if err != nil {
 		t.Fatal(err)
 	}

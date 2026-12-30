@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	pb "game-platform-poc/protocol/gen/addonv1"
-	"game-platform-poc/protocol/registration"
-	"game-platform-poc/protocol/runtimeauth"
+	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
+	"github.com/kagom-project/addons-sdk/registration"
+	"github.com/kagom-project/addons-sdk/runtimeauth"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"

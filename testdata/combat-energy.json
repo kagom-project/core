@@ -1,0 +1,7 @@
+{
+  "revision": "demo-energy-1",
+  "energy": {"id": "game.en", "min": "0", "max": "100", "initial": "30"},
+  "health": {"id": "game.hp", "min": "0", "max": "100", "initial": "100"},
+  "cost": "10",
+  "damage": "40"
+}

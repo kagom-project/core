@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"time"
 
-	"game-platform-poc/protocol/actioninput"
+	"github.com/kagom-project/addons-sdk/actioninput"
 )
 
 var (

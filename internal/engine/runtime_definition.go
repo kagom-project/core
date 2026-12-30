@@ -6,8 +6,8 @@ import (
 	"maps"
 	"regexp"
 
-	"game-platform-poc/protocol/actioninput"
-	"game-platform-poc/protocol/combatconfig"
+	"github.com/kagom-project/addons-sdk/actioninput"
+	"github.com/kagom-project/addons-sdk/configjson"
 )
 
 // RuntimeDefinition is the common execution/view policy for the Player path.
@@ -128,7 +128,7 @@ func (d *RuntimeDefinition) validate(model ActorModel) error {
 			return ErrInvalid
 		}
 		var rules map[string]any
-		if combatconfig.Decode(c.Rules, &rules) != nil || rules == nil {
+		if configjson.Decode(c.Rules, &rules) != nil || rules == nil {
 			return ErrInvalid
 		}
 		for binding, typeID := range c.ActorTypes {

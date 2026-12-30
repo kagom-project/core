@@ -9,12 +9,12 @@ import (
 	"sort"
 	"time"
 
-	"game-platform-poc/core/internal/execution"
-	"game-platform-poc/core/internal/identity"
-	"game-platform-poc/protocol/actioninput"
-	"game-platform-poc/protocol/combatconfig"
-	pb "game-platform-poc/protocol/gen/addonv1"
-	"game-platform-poc/protocol/registration"
+	"github.com/kagom-project/addons-sdk/actioninput"
+	"github.com/kagom-project/addons-sdk/configjson"
+	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
+	"github.com/kagom-project/addons-sdk/registration"
+	"github.com/kagom-project/core/internal/execution"
+	"github.com/kagom-project/core/internal/identity"
 )
 
 type ManagedRuntime interface {
@@ -33,9 +33,9 @@ type PublicResult struct {
 	Rejection string `json:"rejection,omitempty"`
 }
 type PublicActor struct {
-	ID    string                          `json:"actorId"`
-	Type  string                          `json:"actorType"`
-	Stats map[string]combatconfig.Integer `json:"stats"`
+	ID    string                        `json:"actorId"`
+	Type  string                        `json:"actorType"`
+	Stats map[string]configjson.Integer `json:"stats"`
 }
 
 var ErrTargetUnavailable = errors.New("target unavailable")
@@ -210,14 +210,14 @@ func (p *Platform) Get(ctx context.Context, token, actorID string) (PublicActor,
 	return result, err
 }
 func projectActor(a Actor, typeID string, policy ActorViewPolicy, owned bool) PublicActor {
-	result := PublicActor{ID: a.ID, Type: typeID, Stats: map[string]combatconfig.Integer{}}
+	result := PublicActor{ID: a.ID, Type: typeID, Stats: map[string]configjson.Integer{}}
 	fields := append([]string(nil), policy.PublicStats...)
 	if owned {
 		fields = append(fields, policy.OwnerStats...)
 	}
 	for _, stat := range fields {
 		if value, exists := a.Stats[stat]; exists {
-			result.Stats[stat] = combatconfig.Integer(value)
+			result.Stats[stat] = configjson.Integer(value)
 		}
 	}
 	return result

@@ -7,9 +7,10 @@ import (
 	"errors"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"time"
 
-	"game-platform-poc/core/internal/engine"
+	"github.com/kagom-project/core/internal/engine"
 	_ "modernc.org/sqlite"
 )
 
@@ -28,7 +29,11 @@ func OpenInbox(ctx context.Context, path string) (*Inbox, error) {
 	if err != nil {
 		return nil, err
 	}
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(absolute)}
+	uriPath := filepath.ToSlash(absolute)
+	if filepath.VolumeName(absolute) != "" && !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	u := url.URL{Scheme: "file", Path: uriPath}
 	q := url.Values{"_txlock": {"immediate"}, "_pragma": {"foreign_keys(1)", "busy_timeout(5000)", "journal_mode(WAL)", "synchronous(FULL)"}}
 	u.RawQuery = q.Encode()
 	db, err := sql.Open("sqlite", u.String())

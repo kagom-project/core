@@ -8,14 +8,14 @@ import (
 	"reflect"
 	"testing"
 
-	"game-platform-poc/core/internal/addonmanager"
-	"game-platform-poc/core/internal/engine"
+	"github.com/kagom-project/core/internal/addonmanager"
+	"github.com/kagom-project/core/internal/engine"
 )
 
 func TestCreatedActorsWithRealCombatAndPublish(t *testing.T) {
 	root := filepath.Dir(artifacts(t))
 	ctx := context.Background()
-	f, err := os.Open(filepath.Join(root, "examples", "actor-types-energy.json"))
+	f, err := os.Open(filepath.Join("..", "testdata", "actor-types-energy.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

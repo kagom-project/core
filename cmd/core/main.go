@@ -10,9 +10,9 @@ import (
 	"reflect"
 	"strconv"
 
-	"game-platform-poc/core/internal/addonmanager"
-	"game-platform-poc/core/internal/engine"
-	"game-platform-poc/protocol/combatconfig"
+	"github.com/kagom-project/addons-sdk/combatconfig"
+	"github.com/kagom-project/core/internal/addonmanager"
+	"github.com/kagom-project/core/internal/engine"
 )
 
 func main() {

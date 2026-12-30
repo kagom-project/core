@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	"game-platform-poc/core/internal/engine"
+	"github.com/kagom-project/core/internal/engine"
 )
 
 type Sink interface {

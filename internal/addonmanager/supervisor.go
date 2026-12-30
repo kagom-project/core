@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"game-platform-poc/core/internal/execution"
-	pb "game-platform-poc/protocol/gen/addonv1"
+	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
+	"github.com/kagom-project/core/internal/execution"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 )

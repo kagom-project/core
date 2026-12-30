@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"game-platform-poc/core/internal/addonmanager"
-	"game-platform-poc/core/internal/engine"
+	"github.com/kagom-project/core/internal/addonmanager"
+	"github.com/kagom-project/core/internal/engine"
 )
 
 func TestTwoDefinitionsOneCombatProcess(t *testing.T) {
@@ -35,7 +35,6 @@ func TestTwoDefinitionsOneCombatProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	root := filepath.Dir(artifacts(t))
 	for _, tc := range []struct {
 		file, energy, health   string
 		wantEnergy, wantHealth int64
@@ -44,7 +43,7 @@ func TestTwoDefinitionsOneCombatProcess(t *testing.T) {
 		{"combat-stamina.json", "game.stamina", "game.vitality", 65, 175},
 	} {
 		t.Run(tc.file, func(t *testing.T) {
-			f, err := os.Open(filepath.Join(root, "examples", tc.file))
+			f, err := os.Open(filepath.Join("..", "testdata", tc.file))
 			if err != nil {
 				t.Fatal(err)
 			}
