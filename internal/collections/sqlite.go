@@ -1,0 +1,199 @@
+package collections
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strconv"
+)
+
+// InstallSchema is explicitly called by a future Core schema migration. It
+// is not called on current game databases in this review slice.
+func InstallSchema(ctx context.Context, tx *sql.Tx) error {
+	_, e := tx.ExecContext(ctx, `CREATE TABLE item_collections(
+ actor_id TEXT NOT NULL, collection_id TEXT NOT NULL, version TEXT NOT NULL,
+ PRIMARY KEY(actor_id,collection_id));
+ CREATE TABLE item_stacks(
+ actor_id TEXT NOT NULL, collection_id TEXT NOT NULL, item_type TEXT NOT NULL,
+ quantity INTEGER NOT NULL CHECK(quantity>0),
+ PRIMARY KEY(actor_id,collection_id,item_type),
+ FOREIGN KEY(actor_id,collection_id) REFERENCES item_collections(actor_id,collection_id));
+ CREATE TABLE item_instances(
+ instance_id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, collection_id TEXT NOT NULL,
+ item_type TEXT NOT NULL,
+ FOREIGN KEY(actor_id,collection_id) REFERENCES item_collections(actor_id,collection_id));`)
+	return e
+}
+
+// Bootstrap is only for an empty newly migrated ledger with a trusted catalog
+// and initial state. It never resets an existing ledger.
+func Bootstrap(ctx context.Context, tx *sql.Tx, c Catalog, s State) error {
+	if e := c.Validate(s); e != nil {
+		return e
+	}
+	var n int
+	if e := tx.QueryRowContext(ctx, "SELECT count(*) FROM item_collections").Scan(&n); e != nil {
+		return e
+	}
+	if n != 0 {
+		return ErrInvalid
+	}
+	for r, v := range s {
+		if _, e := tx.ExecContext(ctx, "INSERT INTO item_collections VALUES(?,?,?)", r.ActorID, r.CollectionID, strconv.FormatUint(v.Version, 10)); e != nil {
+			return e
+		}
+	}
+	return insertEntries(ctx, tx, s)
+}
+
+// Load returns the complete private ledger for Core validation only. An addon
+// or player must never receive this unfiltered state. A later bounded query
+// adapter will project selected authorized collections.
+func Load(ctx context.Context, tx *sql.Tx) (State, error) {
+	s := State{}
+	rows, e := tx.QueryContext(ctx, "SELECT actor_id,collection_id,version FROM item_collections")
+	if e != nil {
+		return nil, e
+	}
+	for rows.Next() {
+		var r Ref
+		var raw string
+		if e = rows.Scan(&r.ActorID, &r.CollectionID, &raw); e != nil {
+			rows.Close()
+			return nil, e
+		}
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil || v == 0 || strconv.FormatUint(v, 10) != raw {
+			rows.Close()
+			return nil, ErrInvalid
+		}
+		s[r] = Collection{Version: v, Stacks: map[string]int64{}, Instances: map[string]string{}}
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return nil, e
+	}
+	rows, e = tx.QueryContext(ctx, "SELECT actor_id,collection_id,item_type,quantity FROM item_stacks")
+	if e != nil {
+		return nil, e
+	}
+	for rows.Next() {
+		var r Ref
+		var typ string
+		var quantity int64
+		if e = rows.Scan(&r.ActorID, &r.CollectionID, &typ, &quantity); e != nil {
+			rows.Close()
+			return nil, e
+		}
+		v, exists := s[r]
+		if !exists {
+			rows.Close()
+			return nil, ErrInvalid
+		}
+		v.Stacks[typ] = quantity
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return nil, e
+	}
+	rows, e = tx.QueryContext(ctx, "SELECT actor_id,collection_id,instance_id,item_type FROM item_instances")
+	if e != nil {
+		return nil, e
+	}
+	for rows.Next() {
+		var r Ref
+		var id, typ string
+		if e = rows.Scan(&r.ActorID, &r.CollectionID, &id, &typ); e != nil {
+			rows.Close()
+			return nil, e
+		}
+		v, exists := s[r]
+		if !exists {
+			rows.Close()
+			return nil, ErrInvalid
+		}
+		v.Instances[id] = typ
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return nil, e
+	}
+	return s, nil
+}
+func insertEntries(ctx context.Context, tx *sql.Tx, s State) error {
+	for r, v := range s {
+		for id, n := range v.Stacks {
+			if _, e := tx.ExecContext(ctx, "INSERT INTO item_stacks VALUES(?,?,?,?)", r.ActorID, r.CollectionID, id, n); e != nil {
+				return e
+			}
+		}
+		for id, typ := range v.Instances {
+			if _, e := tx.ExecContext(ctx, "INSERT INTO item_instances VALUES(?,?,?,?)", id, r.ActorID, r.CollectionID, typ); e != nil {
+				return e
+			}
+		}
+	}
+	return nil
+}
+
+// CommitMoves participates in a caller-owned SQLite write transaction. The
+// caller must commit the request log, item state, actor stats and outbox in
+// that same transaction and roll it back on any failure. The savepoint also
+// prevents a partially applied move from surviving a failed item adapter call.
+func CommitMoves(ctx context.Context, tx *sql.Tx, c Catalog, scope Scope, expected map[Ref]uint64, moves []Move) (out State, err error) {
+	before, e := Load(ctx, tx)
+	if e != nil {
+		return nil, e
+	}
+	next, e := c.ApplyMoves(before, scope, expected, moves)
+	if e != nil {
+		return nil, e
+	}
+	changed := State{}
+	for r, v := range next {
+		if v.Version != before[r].Version {
+			changed[r] = v
+		}
+	}
+	if _, e = tx.ExecContext(ctx, "SAVEPOINT kagom_item_moves"); e != nil {
+		return nil, e
+	}
+	defer func() {
+		if err != nil {
+			// Rollback must still be attempted if the request context was canceled.
+			if _, e := tx.ExecContext(context.Background(), "ROLLBACK TO kagom_item_moves"); e != nil {
+				err = fmt.Errorf("item rollback failed; abort transaction: %w", e)
+			}
+			_, _ = tx.ExecContext(context.Background(), "RELEASE kagom_item_moves")
+		}
+	}()
+	for r, v := range changed {
+		result, e := tx.ExecContext(ctx, "UPDATE item_collections SET version=? WHERE actor_id=? AND collection_id=? AND version=?", strconv.FormatUint(v.Version, 10), r.ActorID, r.CollectionID, strconv.FormatUint(before[r].Version, 10))
+		if e != nil {
+			return nil, e
+		}
+		n, e := result.RowsAffected()
+		if e != nil {
+			return nil, e
+		}
+		if n != 1 {
+			return nil, ErrConflict
+		}
+		if _, e = tx.ExecContext(ctx, "DELETE FROM item_stacks WHERE actor_id=? AND collection_id=?", r.ActorID, r.CollectionID); e != nil {
+			return nil, e
+		}
+		if _, e = tx.ExecContext(ctx, "DELETE FROM item_instances WHERE actor_id=? AND collection_id=?", r.ActorID, r.CollectionID); e != nil {
+			return nil, e
+		}
+	}
+	if e = insertEntries(ctx, tx, changed); e != nil {
+		return nil, e
+	}
+	if _, e = tx.ExecContext(ctx, "RELEASE kagom_item_moves"); e != nil {
+		return nil, e
+	}
+	return next, nil
+}

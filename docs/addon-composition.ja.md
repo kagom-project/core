@@ -33,3 +33,5 @@ Kagom Coreが認証、状態、権限、リクエスト再送、読み取り依�
 ## 進捗
 
 最初の独立した前提AddonはCurrencyの移転Action。現状の旧Definitionにはenergy/health互換メタデータが必要なため合成テスト定義にはダミー値を置くがCurrencyに戦闘ルールは入れない。この移行負債の解消、型付きInventoryやEffectの拡張は後続。個人ゲームや本番セーブは変更しない。
+
+[アイテムコレクション基盤](item-collections.ja.md) のレビュー実装に、検証モデルと明示トランザクションのSQLiteアダプターを追加した。通信契約・マイグレーション・Inventoryの実行は未接続。Progressionは累積経験値から上限付きでレベルを算出する独立Addonであり、報酬トリガーは未対応。

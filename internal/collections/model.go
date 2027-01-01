@@ -1,0 +1,236 @@
+// Package collections implements Core-owned, game-neutral item state rules.
+// It is a pure commit validator; the execution transport and durable adapter
+// must use the same transaction and trusted owner/capability bindings.
+package collections
+
+import (
+	"errors"
+	"maps"
+	"math"
+	"regexp"
+)
+
+var (
+	ErrInvalid      = errors.New("invalid collection definition or operation")
+	ErrConflict     = errors.New("stale collection version")
+	ErrForbidden    = errors.New("collection operation outside granted scope")
+	ErrCapacity     = errors.New("collection capacity exceeded")
+	ErrInsufficient = errors.New("item unavailable")
+)
+var idPattern = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,127}$`)
+
+func validID(s string) bool { return idPattern.MatchString(s) }
+
+// Stackable types are divisible counts. Unique types have a stable instance
+// identity and always move as one; they are never implicitly merged or split.
+type ItemKind string
+
+const (
+	Stackable ItemKind = "stack"
+	Unique    ItemKind = "instance"
+)
+
+type ItemType struct {
+	Kind     ItemKind
+	MaxStack int64 // one count per item type per collection; unique requires zero
+}
+type Ref struct{ ActorID, CollectionID string }
+type Limit struct{ MaxEntries int }
+type Collection struct {
+	Version   uint64
+	Stacks    map[string]int64  // item type -> quantity
+	Instances map[string]string // immutable instance ID -> item type
+}
+type Catalog struct {
+	Types  map[string]ItemType
+	Limits map[Ref]Limit // Core-resolved collection membership, not client input
+}
+type State map[Ref]Collection
+type Move struct {
+	From, To             Ref
+	ItemType, InstanceID string // exactly one; instance simply moves by identity
+	Quantity             int64  // instance requires 1
+}
+type Route struct{ From, To Ref }
+
+// Scope is constructed by Core from trusted action registration and resolved
+// actor/collection slots. Its route set is directional and cannot be expanded
+// by an addon response.
+type Scope struct {
+	Read map[Ref]bool
+	Move map[Route]bool
+}
+
+func validRef(r Ref) bool { return validID(r.ActorID) && validID(r.CollectionID) }
+func (c Catalog) validate() error {
+	if len(c.Types) == 0 || len(c.Types) > 4096 {
+		return ErrInvalid
+	}
+	for id, t := range c.Types {
+		if !validID(id) {
+			return ErrInvalid
+		}
+		switch t.Kind {
+		case Stackable:
+			if t.MaxStack < 1 || t.MaxStack > 9007199254740991 {
+				return ErrInvalid
+			}
+		case Unique:
+			if t.MaxStack != 0 {
+				return ErrInvalid
+			}
+		default:
+			return ErrInvalid
+		}
+	}
+	for r, l := range c.Limits {
+		if !validRef(r) || l.MaxEntries < 1 || l.MaxEntries > 256 {
+			return ErrInvalid
+		}
+	}
+	return nil
+}
+func copyCollection(c Collection) Collection {
+	out := Collection{Version: c.Version, Stacks: maps.Clone(c.Stacks), Instances: maps.Clone(c.Instances)}
+	if out.Stacks == nil {
+		out.Stacks = map[string]int64{}
+	}
+	if out.Instances == nil {
+		out.Instances = map[string]string{}
+	}
+	return out
+}
+func (c Catalog) Validate(s State) error {
+	if err := c.validate(); err != nil {
+		return err
+	}
+	if len(s) != len(c.Limits) {
+		return ErrInvalid
+	}
+	instances := map[string]bool{}
+	for r, v := range s {
+		limit, ok := c.Limits[r]
+		if !ok || v.Version == 0 {
+			return ErrInvalid
+		}
+		if len(v.Stacks)+len(v.Instances) > limit.MaxEntries {
+			return ErrCapacity
+		}
+		for id, n := range v.Stacks {
+			t, ok := c.Types[id]
+			if !ok || t.Kind != Stackable || n <= 0 || n > t.MaxStack {
+				return ErrInvalid
+			}
+		}
+		for id, typ := range v.Instances {
+			t, ok := c.Types[typ]
+			if !validID(id) || instances[id] || !ok || t.Kind != Unique {
+				return ErrInvalid
+			}
+			instances[id] = true
+		}
+	}
+	return nil
+}
+
+// ApplyMoves evaluates an order-independent bounded batch against trusted
+// catalog and snapshot. Each affected collection requires an authorized read,
+// exact version, and directional route. No input is changed on failure.
+// Received items cannot fund outgoing moves until a later committed action.
+func (c Catalog) ApplyMoves(s State, scope Scope, expected map[Ref]uint64, moves []Move) (State, error) {
+	if len(moves) == 0 || len(moves) > 64 || len(expected) > 128 {
+		return nil, ErrInvalid
+	}
+	if e := c.Validate(s); e != nil {
+		return nil, e
+	}
+	for ref, version := range expected {
+		if !scope.Read[ref] {
+			return nil, ErrForbidden
+		}
+		old, ok := s[ref]
+		if !ok || version == 0 || version != old.Version {
+			return nil, ErrConflict
+		}
+	}
+	next := State{}
+	for r, v := range s {
+		next[r] = copyCollection(v)
+	}
+	changed := map[Ref]bool{}
+	type stackKey struct {
+		ref Ref
+		typ string
+	}
+	outgoing, incoming := map[stackKey]int64{}, map[stackKey]int64{}
+	movedInstances := map[string]bool{}
+	for _, m := range moves {
+		if !validRef(m.From) || !validRef(m.To) || m.From == m.To || (m.ItemType == "") == (m.InstanceID == "") || m.Quantity <= 0 {
+			return nil, ErrInvalid
+		}
+		if !scope.Move[Route{m.From, m.To}] || !scope.Read[m.From] || !scope.Read[m.To] {
+			return nil, ErrForbidden
+		}
+		if expected[m.From] == 0 || expected[m.To] == 0 {
+			return nil, ErrConflict
+		}
+		if m.InstanceID != "" {
+			if !validID(m.InstanceID) || m.Quantity != 1 || movedInstances[m.InstanceID] {
+				return nil, ErrInvalid
+			}
+			typ, ok := s[m.From].Instances[m.InstanceID]
+			if !ok {
+				return nil, ErrInsufficient
+			}
+			movedInstances[m.InstanceID] = true
+			from, to := next[m.From], next[m.To]
+			delete(from.Instances, m.InstanceID)
+			to.Instances[m.InstanceID] = typ
+		} else {
+			t, ok := c.Types[m.ItemType]
+			if !ok || t.Kind != Stackable {
+				return nil, ErrInvalid
+			}
+			from, to := stackKey{m.From, m.ItemType}, stackKey{m.To, m.ItemType}
+			// Compare before adding, avoiding overflow even for an invalid large input.
+			if s[m.From].Stacks[m.ItemType]-outgoing[from] < m.Quantity {
+				return nil, ErrInsufficient
+			}
+			outgoing[from] += m.Quantity
+			// At most 64 bounded transfers, so this sum fits int64 (the per-stack
+			// bound is 2^53-1). Capacity is checked against the final state.
+			incoming[to] += m.Quantity
+		}
+		changed[m.From], changed[m.To] = true, true
+	}
+	stackChanges := map[stackKey]bool{}
+	for k := range outgoing {
+		stackChanges[k] = true
+	}
+	for k := range incoming {
+		stackChanges[k] = true
+	}
+	for k := range stackChanges {
+		n := s[k.ref].Stacks[k.typ] - outgoing[k] + incoming[k]
+		if n > c.Types[k.typ].MaxStack {
+			return nil, ErrCapacity
+		}
+		if n == 0 {
+			delete(next[k.ref].Stacks, k.typ)
+		} else {
+			next[k.ref].Stacks[k.typ] = n
+		}
+	}
+	for r := range changed {
+		v := next[r]
+		if v.Version == math.MaxUint64 {
+			return nil, ErrConflict
+		}
+		v.Version++
+		next[r] = v
+	}
+	if e := c.Validate(next); e != nil {
+		return nil, e
+	}
+	return next, nil
+}
