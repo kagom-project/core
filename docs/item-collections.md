@@ -31,3 +31,11 @@ The SQLite adapter installs tables only on explicitly supplied transactions, boo
 4. Exploration and event rewards: authorized triggers, then add selected feature dependencies.
 
 Currency and Progression operate on scoped stats independently of item collections. Progression can calculate levels but does not grant XP. Combat remains independent unless a game's explicit composition chooses equipment or progression effects. No production data or private game content is involved.
+
+## Owner-only runtime slice
+
+The Core player embedding API now connects the item model to the additive SDK review revision. A configured game opts into item state with itemCollections (types: kind/maxStack; actorCollections: collection templates by actor type), and declares collectionBindings on a registered action. Owner-visible collections are explicitly listed in ownerCollections. New configured item games create schema version 6 and initialize collections and random Core-generated instance IDs atomically with actors. Existing stat-only configured games stay on schema 5; a mismatch or any published change to an existing item model is rejected instead of migrating or resetting saves.
+
+The collections.read and collections.move grants are separately negotiated. The scoped core.collection.get query accepts actorBinding and collectionSlot only, returns a versioned snapshot with authoritative entry/stack limits, and does not expose other owners. The query uses only the authenticated actor's item rows. Player Get/State return only explicitly owner-visible collections; Targets and public Get omit them. Core commit checks item read dependencies even on rejections, fences process/revision/identity, and commits authorized item moves, stat adjustments, request result and outbox in one SQLite transaction. The mixed plan test rejects foreign, overdraw and unread moves without changing the accompanying stat.
+
+This supersedes the unconnected scope above for the owner-only player path. Cross-owner exchanges, dynamic catalog migrations, item create/consume/update, reward triggers and no-code presentation declarations remain pending. The stat-only legacy CLI/HTTP path is unchanged.

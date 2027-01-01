@@ -71,7 +71,7 @@ func openSQLite(ctx context.Context, path string, initial []Actor, definition *D
 		if err := t.tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 			return err
 		}
-		if version == 3 || version == 4 || version == 5 {
+		if version == 3 || version == 4 || version == 5 || version == 6 {
 			if definition == nil {
 				return fmt.Errorf("configured database requires a matching definition")
 			}
@@ -89,7 +89,15 @@ func openSQLite(ctx context.Context, path string, initial []Actor, definition *D
 				}
 			}
 			if version == 3 || version == 4 {
-				return migrateActorProfiles(t, *definition)
+				if err := migrateActorProfiles(t, *definition); err != nil {
+					return err
+				}
+			}
+			if version < 6 && definition.ItemCollections != nil {
+				return migrateItemCollections(t, *definition)
+			}
+			if version == 6 && definition.ItemCollections == nil {
+				return fmt.Errorf("collection schema requires matching item model")
 			}
 			return nil
 		}
@@ -150,6 +158,9 @@ PRAGMA user_version=2;`
 				return err
 			}
 			if err = migrateActorProfiles(t, *definition); err != nil {
+				return err
+			}
+			if err = migrateItemCollections(t, *definition); err != nil {
 				return err
 			}
 		}

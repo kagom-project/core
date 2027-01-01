@@ -13,6 +13,7 @@ import (
 	"github.com/kagom-project/addons-sdk/configjson"
 	pb "github.com/kagom-project/addons-sdk/gen/addonv1"
 	"github.com/kagom-project/addons-sdk/registration"
+	"github.com/kagom-project/core/internal/collections"
 	"github.com/kagom-project/core/internal/execution"
 	"github.com/kagom-project/core/internal/identity"
 )
@@ -33,9 +34,10 @@ type PublicResult struct {
 	Rejection string `json:"rejection,omitempty"`
 }
 type PublicActor struct {
-	ID    string                        `json:"actorId"`
-	Type  string                        `json:"actorType"`
-	Stats map[string]configjson.Integer `json:"stats"`
+	ID          string                        `json:"actorId"`
+	Type        string                        `json:"actorType"`
+	Stats       map[string]configjson.Integer `json:"stats"`
+	Collections map[string]CollectionView     `json:"collections,omitempty"`
 }
 
 var ErrTargetUnavailable = errors.New("target unavailable")
@@ -109,7 +111,7 @@ func validateRuntimeActions(d Definition, actions map[string]*registration.Actio
 			return ErrInvalid
 		}
 		definition := a.Definition()
-		if len(c.ActorTypes) != len(definition.ActorBindings) || len(c.StatBindings) != len(definition.StatSlots) {
+		if len(c.ActorTypes) != len(definition.ActorBindings) || len(c.StatBindings) != len(definition.StatSlots) || len(c.CollectionBindings) != len(definition.CollectionSlots) {
 			return ErrInvalid
 		}
 		for _, b := range definition.ActorBindings {
@@ -119,6 +121,27 @@ func validateRuntimeActions(d Definition, actions map[string]*registration.Actio
 		}
 		for _, s := range definition.StatSlots {
 			if c.StatBindings[s.Name] == "" {
+				return ErrInvalid
+			}
+		}
+		// First slice: collection scopes may only reference the authenticated
+		// request source. Other actors require a separately designed policy.
+		owners := map[string]bool{}
+		for _, b := range definition.ActorBindings {
+			owners[b.Name] = b.From == pb.ActorBindingDefinition_REQUEST_SOURCE
+		}
+		for _, slot := range definition.CollectionSlots {
+			if c.CollectionBindings[slot.Name] == "" {
+				return ErrInvalid
+			}
+		}
+		for _, scope := range definition.CollectionReadScope {
+			if !owners[scope.ActorBinding] || !d.ItemCollections.has(c.ActorTypes[scope.ActorBinding], c.CollectionBindings[scope.CollectionSlot]) {
+				return ErrInvalid
+			}
+		}
+		for _, m := range definition.CollectionMoveScope {
+			if c.CollectionBindings[m.SourceCollectionSlot] == c.CollectionBindings[m.TargetCollectionSlot] {
 				return ErrInvalid
 			}
 		}
@@ -230,7 +253,7 @@ func (p *Platform) Get(ctx context.Context, token, actorID string) (PublicActor,
 				return ErrTargetUnavailable
 			}
 			result = projectActor(a, profiles[actorID].TypeID, policy, owned[actorID])
-			return nil
+			return t.projectCollections(*d, &result, owned[actorID])
 		})
 	})
 	return result, err
@@ -290,7 +313,11 @@ func (p *Platform) State(ctx context.Context, token string) (PlayerState, error)
 				if !exists || profiles[g.ActorID].TypeID != g.ActorType {
 					continue
 				}
-				result.Actors = append(result.Actors, projectActor(a, g.ActorType, d.Runtime.ActorPolicies[g.ActorType], true))
+				projected := projectActor(a, g.ActorType, d.Runtime.ActorPolicies[g.ActorType], true)
+				if err = t.projectCollections(*d, &projected, true); err != nil {
+					return err
+				}
+				result.Actors = append(result.Actors, projected)
 			}
 			for id := range d.Runtime.Actions {
 				result.Actions = append(result.Actions, id)
@@ -405,9 +432,10 @@ func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput,
 	var config ActionConfig
 	var bound registration.Binding
 	var snapshots []*pb.ActorSnapshot
-	var actorEpoch string
+	var actorEpoch, actorType string
 	err = p.identity.WithActor(ctx, token, input.ActorID, "", func(_ identity.Principal, grant identity.ActorGrant) error {
 		actorEpoch = grant.Epoch
+		actorType = grant.ActorType
 		return p.store.transact(ctx, func(state stateTx) error {
 			t := state.(*sqliteTx)
 			d, err := t.activeDefinition()
@@ -429,7 +457,7 @@ func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput,
 			if !exists {
 				return ErrInvalid
 			}
-			bound, err = p.actions[input.ActionID].Bind(input.ActorID, claim.Parameters, config.StatBindings)
+			bound, err = p.actions[input.ActionID].BindCollections(input.ActorID, claim.Parameters, config.StatBindings, config.CollectionBindings)
 			if err != nil {
 				return ErrInvalid
 			}
@@ -504,12 +532,42 @@ func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput,
 		})
 		return result, err
 	}
+	readCollection := func(ctx context.Context, ref registration.CollectionRef) (*pb.CollectionSnapshot, error) {
+		if ref.ActorID != input.ActorID || !bound.CanReadCollection(ref) {
+			return nil, ErrUnauthorized
+		}
+		var snapshot *pb.CollectionSnapshot
+		err := p.identity.WithActor(ctx, token, input.ActorID, actorEpoch, func(identity.Principal, identity.ActorGrant) error {
+			return p.store.transact(ctx, func(state stateTx) error {
+				t := state.(*sqliteTx)
+				active, e := t.activeDefinition()
+				if e != nil {
+					return e
+				}
+				if active.Revision != definition.Revision {
+					return execution.ErrConflict
+				}
+				c, s, e := t.actorItemState(*active, ref.ActorID, actorType)
+				if e != nil {
+					return e
+				}
+				k := collections.Ref{ActorID: ref.ActorID, CollectionID: ref.CollectionID}
+				v, exists := s[k]
+				if !exists {
+					return ErrInvalid
+				}
+				snapshot = collectionSnapshot(k, v, c)
+				return nil
+			})
+		})
+		return snapshot, err
+	}
 	request := &pb.ExecuteActionRequest{RequestId: claim.ExecutionID, ActionId: input.ActionID, ActorId: input.ActorID, ParametersJson: claim.Parameters, GameDefinitionVersion: definition.Revision, RulesJson: append([]byte(nil), config.Rules...)}
 	runtime := p.runtimes[input.ActionID]
 	if runtime == nil {
 		return RequestView{}, ErrInvalid
 	}
-	attempt, err := runtime.OpenExecution(rpcCtx, execution.Spec{Request: request, ConfigID: config.ConfigID, Stats: config.StatBindings, Initial: snapshots, Read: read, Authorize: authorize})
+	attempt, err := runtime.OpenExecution(rpcCtx, execution.Spec{Request: request, ConfigID: config.ConfigID, Stats: config.StatBindings, Collections: config.CollectionBindings, Initial: snapshots, Read: read, ReadCollection: readCollection, Authorize: authorize})
 	if err != nil {
 		return RequestView{}, executionError(err)
 	}
@@ -523,7 +581,7 @@ func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput,
 	}
 	var public PublicResult
 	var status RequestState
-	err = attempt.Commit(func(deps map[string]uint64) error {
+	err = attempt.CommitWithCollections(func(deps map[string]uint64, collectionDeps map[registration.CollectionRef]uint64) error {
 		return p.identity.WithActor(rpcCtx, token, input.ActorID, actorEpoch, func(identity.Principal, identity.ActorGrant) error {
 			return p.store.transact(rpcCtx, func(state stateTx) error {
 				t := state.(*sqliteTx)
@@ -545,6 +603,27 @@ func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput,
 					a, exists := actors[id]
 					if (v == 0 && exists) || (v != 0 && (!exists || a.Version != v)) {
 						return ErrConflict
+					}
+				}
+				// Item read dependencies also fence rejected outcomes.
+				var itemCatalog collections.Catalog
+				expectedItems := map[collections.Ref]uint64{}
+				if len(collectionDeps) > 0 || len(bound.Collections) > 0 {
+					c, itemState, e := t.actorItemState(*active, input.ActorID, actorType)
+					if e != nil {
+						return e
+					}
+					itemCatalog = c
+					for ref, v := range collectionDeps {
+						if ref.ActorID != input.ActorID || !bound.CanReadCollection(ref) {
+							return ErrPlan
+						}
+						k := collections.Ref{ActorID: ref.ActorID, CollectionID: ref.CollectionID}
+						current, exists := itemState[k]
+						if !exists || current.Version != v {
+							return ErrConflict
+						}
+						expectedItems[k] = v
 					}
 				}
 				if response == nil {
@@ -575,7 +654,28 @@ func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput,
 					bounds[stat.ID] = stat
 				}
 				seen, next := map[string]bool{}, map[string]Actor{}
+				var itemMoves []collections.Move
 				for _, mutation := range mutations {
+					if move := mutation.GetMoveItem(); move != nil {
+						if move.Source == nil || move.Target == nil || move.Quantity <= 0 {
+							return ErrPlan
+						}
+						from, to := registration.CollectionRef{ActorID: move.Source.ActorId, CollectionID: move.Source.CollectionId}, registration.CollectionRef{ActorID: move.Target.ActorId, CollectionID: move.Target.CollectionId}
+						if from.ActorID != input.ActorID || to.ActorID != input.ActorID || !bound.CanMoveCollection(from, to) {
+							return ErrPlan
+						}
+						operation := collections.Move{From: collections.Ref{ActorID: from.ActorID, CollectionID: from.CollectionID}, To: collections.Ref{ActorID: to.ActorID, CollectionID: to.CollectionID}, Quantity: move.Quantity}
+						switch v := move.Item.(type) {
+						case *pb.MoveItem_ItemType:
+							operation.ItemType = v.ItemType
+						case *pb.MoveItem_InstanceId:
+							operation.InstanceID = v.InstanceId
+						default:
+							return ErrPlan
+						}
+						itemMoves = append(itemMoves, operation)
+						continue
+					}
 					adjust := mutation.GetAdjustStat()
 					if adjust == nil || adjust.Delta == 0 || !bound.CanMutate(adjust.ActorId, adjust.StatId) {
 						return ErrPlan
@@ -608,6 +708,24 @@ func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput,
 				for _, event := range events {
 					if err := validateEvent(event, config, bound); err != nil {
 						return err
+					}
+				}
+				if len(itemMoves) > 0 {
+					scope := collections.Scope{Read: map[collections.Ref]bool{}, Move: map[collections.Route]bool{}}
+					for _, m := range itemMoves {
+						scope.Read[m.From] = bound.CanReadCollection(registration.CollectionRef{ActorID: m.From.ActorID, CollectionID: m.From.CollectionID})
+						scope.Read[m.To] = bound.CanReadCollection(registration.CollectionRef{ActorID: m.To.ActorID, CollectionID: m.To.CollectionID})
+						scope.Move[collections.Route{From: m.From, To: m.To}] = true
+					}
+					// Include all scoped read dependencies, not only changed collections.
+					for r := range expectedItems {
+						scope.Read[r] = true
+					}
+					if _, e := collections.CommitActorMoves(rpcCtx, t.tx, itemCatalog, scope, expectedItems, itemMoves, input.ActorID); e != nil {
+						if errors.Is(e, collections.ErrConflict) {
+							return ErrConflict
+						}
+						return ErrPlan
 					}
 				}
 				result := Result{RequestID: claim.ExecutionID, Outcome: public.Outcome, Rejection: public.Rejection, Versions: map[string]uint64{}}

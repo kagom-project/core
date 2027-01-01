@@ -21,7 +21,8 @@ func InstallSchema(ctx context.Context, tx *sql.Tx) error {
  CREATE TABLE item_instances(
  instance_id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, collection_id TEXT NOT NULL,
  item_type TEXT NOT NULL,
- FOREIGN KEY(actor_id,collection_id) REFERENCES item_collections(actor_id,collection_id));`)
+ FOREIGN KEY(actor_id,collection_id) REFERENCES item_collections(actor_id,collection_id));
+ CREATE INDEX item_instances_actor ON item_instances(actor_id,collection_id);`)
 	return e
 }
 
@@ -49,9 +50,25 @@ func Bootstrap(ctx context.Context, tx *sql.Tx, c Catalog, s State) error {
 // Load returns the complete private ledger for Core validation only. An addon
 // or player must never receive this unfiltered state. A later bounded query
 // adapter will project selected authorized collections.
-func Load(ctx context.Context, tx *sql.Tx) (State, error) {
+func Load(ctx context.Context, tx *sql.Tx) (State, error) { return load(ctx, tx, "") }
+
+// LoadActor only reads the authenticated actor's own collections. Callers
+// still validate against the published catalog and project scoped entries.
+func LoadActor(ctx context.Context, tx *sql.Tx, actor string) (State, error) {
+	if !validID(actor) {
+		return nil, ErrInvalid
+	}
+	return load(ctx, tx, actor)
+}
+func load(ctx context.Context, tx *sql.Tx, actor string) (State, error) {
+	query := func(sqlText string) (*sql.Rows, error) {
+		if actor != "" {
+			return tx.QueryContext(ctx, sqlText+" WHERE actor_id=?", actor)
+		}
+		return tx.QueryContext(ctx, sqlText)
+	}
 	s := State{}
-	rows, e := tx.QueryContext(ctx, "SELECT actor_id,collection_id,version FROM item_collections")
+	rows, e := query("SELECT actor_id,collection_id,version FROM item_collections")
 	if e != nil {
 		return nil, e
 	}
@@ -74,7 +91,7 @@ func Load(ctx context.Context, tx *sql.Tx) (State, error) {
 	if e != nil {
 		return nil, e
 	}
-	rows, e = tx.QueryContext(ctx, "SELECT actor_id,collection_id,item_type,quantity FROM item_stacks")
+	rows, e = query("SELECT actor_id,collection_id,item_type,quantity FROM item_stacks")
 	if e != nil {
 		return nil, e
 	}
@@ -98,7 +115,7 @@ func Load(ctx context.Context, tx *sql.Tx) (State, error) {
 	if e != nil {
 		return nil, e
 	}
-	rows, e = tx.QueryContext(ctx, "SELECT actor_id,collection_id,instance_id,item_type FROM item_instances")
+	rows, e = query("SELECT actor_id,collection_id,instance_id,item_type FROM item_instances")
 	if e != nil {
 		return nil, e
 	}
@@ -123,6 +140,36 @@ func Load(ctx context.Context, tx *sql.Tx) (State, error) {
 	}
 	return s, nil
 }
+
+// CreateActor initializes a single new actor. Its caller must own the same
+// transaction as creation of the actor profile. Existing collections cannot
+// be reset or appended to.
+func CreateActor(ctx context.Context, tx *sql.Tx, c Catalog, s State, actor string) error {
+	if !validID(actor) {
+		return ErrInvalid
+	}
+	if e := c.Validate(s); e != nil {
+		return e
+	}
+	for r := range s {
+		if r.ActorID != actor {
+			return ErrInvalid
+		}
+	}
+	var n int
+	if e := tx.QueryRowContext(ctx, "SELECT count(*) FROM item_collections WHERE actor_id=?", actor).Scan(&n); e != nil {
+		return e
+	}
+	if n != 0 {
+		return ErrInvalid
+	}
+	for r, v := range s {
+		if _, e := tx.ExecContext(ctx, "INSERT INTO item_collections VALUES(?,?,?)", r.ActorID, r.CollectionID, strconv.FormatUint(v.Version, 10)); e != nil {
+			return e
+		}
+	}
+	return insertEntries(ctx, tx, s)
+}
 func insertEntries(ctx context.Context, tx *sql.Tx, s State) error {
 	for r, v := range s {
 		for id, n := range v.Stacks {
@@ -144,7 +191,24 @@ func insertEntries(ctx context.Context, tx *sql.Tx, s State) error {
 // that same transaction and roll it back on any failure. The savepoint also
 // prevents a partially applied move from surviving a failed item adapter call.
 func CommitMoves(ctx context.Context, tx *sql.Tx, c Catalog, scope Scope, expected map[Ref]uint64, moves []Move) (out State, err error) {
-	before, e := Load(ctx, tx)
+	return commitMoves(ctx, tx, c, scope, expected, moves, "")
+}
+
+// CommitActorMoves is the owner-only execution path. It validates the actor's
+// complete local state; global instance identity is enforced by the SQL key.
+func CommitActorMoves(ctx context.Context, tx *sql.Tx, c Catalog, scope Scope, expected map[Ref]uint64, moves []Move, actor string) (State, error) {
+	if !validID(actor) {
+		return nil, ErrInvalid
+	}
+	for r := range c.Limits {
+		if r.ActorID != actor {
+			return nil, ErrForbidden
+		}
+	}
+	return commitMoves(ctx, tx, c, scope, expected, moves, actor)
+}
+func commitMoves(ctx context.Context, tx *sql.Tx, c Catalog, scope Scope, expected map[Ref]uint64, moves []Move, actor string) (out State, err error) {
+	before, e := load(ctx, tx, actor)
 	if e != nil {
 		return nil, e
 	}

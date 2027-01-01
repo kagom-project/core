@@ -21,22 +21,24 @@ type RuntimeDefinition struct {
 var metadataIdentifier = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,127}$`)
 
 type ActionConfig struct {
-	ConfigID     string               `json:"configId"`
-	ActorTypes   map[string]string    `json:"actorTypes"`
-	StatBindings map[string]string    `json:"statBindings"`
-	Rules        json.RawMessage      `json:"rules"`
-	Outcomes     []string             `json:"outcomes"`
-	Rejections   []string             `json:"rejections"`
-	Events       map[string]EventRule `json:"events"`
+	ConfigID           string               `json:"configId"`
+	ActorTypes         map[string]string    `json:"actorTypes"`
+	CollectionBindings map[string]string    `json:"collectionBindings,omitempty"`
+	StatBindings       map[string]string    `json:"statBindings"`
+	Rules              json.RawMessage      `json:"rules"`
+	Outcomes           []string             `json:"outcomes"`
+	Rejections         []string             `json:"rejections"`
+	Events             map[string]EventRule `json:"events"`
 }
 type EventRule struct {
 	Schema      json.RawMessage   `json:"schema"`
 	ActorFields map[string]string `json:"actorFields"`
 }
 type ActorViewPolicy struct {
-	Public      bool     `json:"public"`
-	PublicStats []string `json:"publicStats"`
-	OwnerStats  []string `json:"ownerStats"`
+	Public           bool     `json:"public"`
+	PublicStats      []string `json:"publicStats"`
+	OwnerCollections []string `json:"ownerCollections,omitempty"`
+	OwnerStats       []string `json:"ownerStats"`
 }
 
 func cloneRuntime(d *RuntimeDefinition) *RuntimeDefinition {
@@ -47,6 +49,7 @@ func cloneRuntime(d *RuntimeDefinition) *RuntimeDefinition {
 	for id, c := range d.Actions {
 		c.ActorTypes = maps.Clone(c.ActorTypes)
 		c.StatBindings = maps.Clone(c.StatBindings)
+		c.CollectionBindings = maps.Clone(c.CollectionBindings)
 		c.Rules = append([]byte(nil), c.Rules...)
 		c.Outcomes = append([]string(nil), c.Outcomes...)
 		c.Rejections = append([]string(nil), c.Rejections...)
@@ -62,6 +65,7 @@ func cloneRuntime(d *RuntimeDefinition) *RuntimeDefinition {
 	for id, p := range d.ActorPolicies {
 		p.PublicStats = append([]string(nil), p.PublicStats...)
 		p.OwnerStats = append([]string(nil), p.OwnerStats...)
+		p.OwnerCollections = append([]string(nil), p.OwnerCollections...)
 		out.ActorPolicies[id] = p
 	}
 	return out
@@ -124,7 +128,7 @@ func (d *RuntimeDefinition) validate(model ActorModel) error {
 		}
 	}
 	for id, c := range d.Actions {
-		if !identifier.MatchString(id) || !metadataIdentifier.MatchString(c.ConfigID) || len(c.ActorTypes) == 0 || len(c.ActorTypes) > 16 || len(c.StatBindings) == 0 || len(c.StatBindings) > 16 || len(c.Rules) > 16384 {
+		if !identifier.MatchString(id) || !metadataIdentifier.MatchString(c.ConfigID) || len(c.ActorTypes) == 0 || len(c.ActorTypes) > 16 || (len(c.StatBindings) == 0 && len(c.CollectionBindings) == 0) || len(c.CollectionBindings) > 16 || len(c.StatBindings) > 16 || len(c.Rules) > 16384 {
 			return ErrInvalid
 		}
 		var rules map[string]any
