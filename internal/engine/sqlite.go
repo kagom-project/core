@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/kagom-project/core/internal/collections"
 	"net/url"
 	"path/filepath"
 	"strconv"
@@ -71,7 +72,7 @@ func openSQLite(ctx context.Context, path string, initial []Actor, definition *D
 		if err := t.tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 			return err
 		}
-		if version == 3 || version == 4 || version == 5 || version == 6 {
+		if version == 3 || version == 4 || version == 5 || version == 6 || version == 7 {
 			if definition == nil {
 				return fmt.Errorf("configured database requires a matching definition")
 			}
@@ -96,8 +97,15 @@ func openSQLite(ctx context.Context, path string, initial []Actor, definition *D
 			if version < 6 && definition.ItemCollections != nil {
 				return migrateItemCollections(t, *definition)
 			}
-			if version == 6 && definition.ItemCollections == nil {
+			if version >= 6 && definition.ItemCollections == nil {
 				return fmt.Errorf("collection schema requires matching item model")
+			}
+			if version == 6 {
+				if err := collections.InstallInstanceHistory(ctx, t.tx); err != nil {
+					return err
+				}
+				_, err := t.tx.ExecContext(ctx, "PRAGMA user_version=7")
+				return err
 			}
 			return nil
 		}

@@ -30,13 +30,37 @@ func (m mixedRuntime) ExecuteAction(ctx context.Context, r *pb.ExecuteActionRequ
 	if e := json.Unmarshal(r.ParametersJson, &input); e != nil {
 		return nil, e
 	}
-	if input["mode"] != "no-read" {
+	if input["mode"] != "no-read" && input["mode"] != "unread-create" {
 		for _, slot := range []string{"first", "second"} {
 			raw, _ := json.Marshal(map[string]string{"actorBinding": "owner", "collectionSlot": slot})
 			if _, e := m.hub.Query(metadata.NewIncomingContext(ctx, metadata.Pairs(runtimeauth.Header, m.token)), &pb.QueryRequest{ContextHandle: r.ContextHandle, QueryId: "core.collection.get", ParametersJson: raw}); e != nil {
 				return nil, e
 			}
 		}
+	}
+	mode := input["mode"]
+	if mode == "create" || mode == "consume" || mode == "unlisted" || mode == "too-large" || mode == "unread-create" || mode == "invalid-stat" {
+		delta := int64(-1)
+		var item *pb.Mutation
+		if mode == "consume" {
+			delta = 1
+			item = &pb.Mutation{Operation: &pb.Mutation_ConsumeItem{ConsumeItem: &pb.ConsumeItem{Source: &pb.CollectionRef{ActorId: r.ActorId, CollectionId: "bag"}, Item: &pb.ConsumeItem_ItemType{ItemType: "ore"}, Quantity: 2}}}
+		} else {
+			typ := "ore"
+			n := int64(2)
+			if mode == "unlisted" {
+				typ = "blade"
+				n = 1
+			}
+			if mode == "too-large" {
+				n = 11
+			}
+			if mode == "invalid-stat" {
+				delta = -999
+			}
+			item = &pb.Mutation{Operation: &pb.Mutation_CreateItem{CreateItem: &pb.CreateItem{Target: &pb.CollectionRef{ActorId: r.ActorId, CollectionId: "bag"}, ItemType: typ, Quantity: n}}}
+		}
+		return &pb.ExecuteActionResponse{Result: &pb.ExecuteActionResponse_Plan{Plan: &pb.EffectPlan{Outcome: "moved", Mutations: []*pb.Mutation{{Operation: &pb.Mutation_AdjustStat{AdjustStat: &pb.AdjustStat{ActorId: r.ActorId, StatId: "sample.en", Delta: delta}}}, item}}}}, nil
 	}
 	n := int64(2)
 	if input["mode"] == "overdraw" {
@@ -55,17 +79,17 @@ func TestPlatformMixedItemStatCommitAndReject(t *testing.T) {
 	ctx := context.Background()
 	d := itemDefinition(t)
 	action := &pb.ActionDefinition{ActionId: "inventory.test", AllowedTriggers: []string{"player"}, ConfigId: "inventory.testRules", SchemaProfile: actioninput.Profile,
-		InputSchemaJson:      []byte(`{"type":"object","properties":{"mode":{"type":"string","enum":["good","overdraw","foreign","no-read"]}},"required":["mode"],"additionalProperties":false}`),
-		ActorBindings:        []*pb.ActorBindingDefinition{{Name: "owner", From: pb.ActorBindingDefinition_REQUEST_SOURCE}},
-		StatSlots:            []*pb.StatSlotDefinition{{Name: "energy", ValueType: "int64"}},
-		ReadScope:            []*pb.StatScope{{ActorBinding: "owner", StatSlot: "energy"}},
-		MutationScope:        []*pb.MutationScope{{Operation: "adjust_stat", ActorBinding: "owner", StatSlot: "energy"}},
-		CollectionSlots:      []*pb.CollectionSlotDefinition{{Name: "first"}, {Name: "second"}},
-		CollectionReadScope:  []*pb.CollectionReadScope{{ActorBinding: "owner", CollectionSlot: "first"}, {ActorBinding: "owner", CollectionSlot: "second"}},
-		CollectionMoveScope:  []*pb.CollectionMoveScope{{SourceActorBinding: "owner", SourceCollectionSlot: "first", TargetActorBinding: "owner", TargetCollectionSlot: "second"}},
-		RequiredCapabilities: []string{"stats.read", "stats.adjust", "collections.read", "collections.move"}}
+		InputSchemaJson:       []byte(`{"type":"object","properties":{"mode":{"type":"string","enum":["good","overdraw","foreign","no-read","create","consume","unlisted","too-large","unread-create","invalid-stat"]}},"required":["mode"],"additionalProperties":false}`),
+		ActorBindings:         []*pb.ActorBindingDefinition{{Name: "owner", From: pb.ActorBindingDefinition_REQUEST_SOURCE}},
+		StatSlots:             []*pb.StatSlotDefinition{{Name: "energy", ValueType: "int64"}},
+		ReadScope:             []*pb.StatScope{{ActorBinding: "owner", StatSlot: "energy"}},
+		MutationScope:         []*pb.MutationScope{{Operation: "adjust_stat", ActorBinding: "owner", StatSlot: "energy"}},
+		CollectionSlots:       []*pb.CollectionSlotDefinition{{Name: "first"}, {Name: "second"}},
+		CollectionReadScope:   []*pb.CollectionReadScope{{ActorBinding: "owner", CollectionSlot: "first"}, {ActorBinding: "owner", CollectionSlot: "second"}},
+		CollectionMoveScope:   []*pb.CollectionMoveScope{{SourceActorBinding: "owner", SourceCollectionSlot: "first", TargetActorBinding: "owner", TargetCollectionSlot: "second"}},
+		CollectionCreateScope: []*pb.CollectionReadScope{{ActorBinding: "owner", CollectionSlot: "first"}}, CollectionConsumeScope: []*pb.CollectionReadScope{{ActorBinding: "owner", CollectionSlot: "first"}}, RequiredCapabilities: []string{"stats.read", "stats.adjust", "collections.read", "collections.move", "collections.create", "collections.consume"}}
 	typ := d.Runtime.PlayerActorTypes[0]
-	d.Runtime.Actions = map[string]ActionConfig{action.ActionId: {ConfigID: action.ConfigId, ActorTypes: map[string]string{"owner": typ}, StatBindings: map[string]string{"energy": "sample.en"}, CollectionBindings: map[string]string{"first": "bag", "second": "box"}, Rules: json.RawMessage("{}"), Outcomes: []string{"moved"}, Rejections: []string{"REJECTED"}, Events: map[string]EventRule{}}}
+	d.Runtime.Actions = map[string]ActionConfig{action.ActionId: {ConfigID: action.ConfigId, ActorTypes: map[string]string{"owner": typ}, StatBindings: map[string]string{"energy": "sample.en"}, CollectionBindings: map[string]string{"first": "bag", "second": "box"}, ItemEffectTypes: []string{"ore"}, MaxItemQuantity: 10, Rules: json.RawMessage("{}"), Outcomes: []string{"moved"}, Rejections: []string{"REJECTED"}, Events: map[string]EventRule{}}}
 	desc := &pb.DescribeResponse{AddonId: "inventory", AddonVersion: "1", ProtocolVersion: "2", ActionIds: []string{action.ActionId}, RequestedCapabilities: action.RequiredCapabilities, Actions: []*pb.ActionDefinition{action}}
 	registered, e := registration.Compile(desc.AddonId, desc.ActionIds, desc.RequestedCapabilities, desc.Actions)
 	if e != nil {
@@ -114,7 +138,7 @@ func TestPlatformMixedItemStatCommitAndReject(t *testing.T) {
 		raw, _ := json.Marshal(map[string]string{"mode": mode})
 		return p.Execute(ctx, session.Token, PlayerInput{RecoveryEpoch: state.RecoveryEpoch, RequestID: id, ActionID: action.ActionId, ActorID: actor.ID, Parameters: raw}, state.Revision)
 	}
-	for _, mode := range []string{"overdraw", "foreign", "no-read"} {
+	for _, mode := range []string{"overdraw", "foreign", "no-read", "unlisted", "too-large", "unread-create", "invalid-stat"} {
 		if r, e := execute(mode, mode); e == nil || !(errors.Is(e, ErrPlan) || errors.Is(e, ErrConflict)) {
 			t.Fatal(r, e)
 		}
@@ -127,6 +151,21 @@ func TestPlatformMixedItemStatCommitAndReject(t *testing.T) {
 	check(5, 29)
 	replay, e := execute("valid", "good")
 	if e != nil || replay.ExecutionID != result.ExecutionID {
+		t.Fatal(replay, e)
+	}
+	check(5, 29)
+	buy, e := execute("buy", "create")
+	if e != nil || buy.State != RequestCommitted {
+		t.Fatal(buy, e)
+	}
+	check(7, 28)
+	sell, e := execute("sell", "consume")
+	if e != nil || sell.State != RequestCommitted {
+		t.Fatal(sell, e)
+	}
+	check(5, 29)
+	replay, e = execute("buy", "create")
+	if e != nil || replay.ExecutionID != buy.ExecutionID {
 		t.Fatal(replay, e)
 	}
 	check(5, 29)

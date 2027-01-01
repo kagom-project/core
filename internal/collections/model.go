@@ -52,13 +52,30 @@ type Move struct {
 	Quantity             int64  // instance requires 1
 }
 type Route struct{ From, To Ref }
+type Create struct {
+	To       Ref
+	ItemType string
+	Quantity int64
+}
+type Consume struct {
+	From                 Ref
+	ItemType, InstanceID string
+	Quantity             int64
+}
+type ItemAccess struct {
+	Ref      Ref
+	ItemType string
+}
 
 // Scope is constructed by Core from trusted action registration and resolved
 // actor/collection slots. Its route set is directional and cannot be expanded
 // by an addon response.
 type Scope struct {
-	Read map[Ref]bool
-	Move map[Route]bool
+	Read        map[Ref]bool
+	Move        map[Route]bool
+	Create      map[ItemAccess]bool
+	Consume     map[ItemAccess]bool
+	MaxQuantity int64
 }
 
 func validRef(r Ref) bool { return validID(r.ActorID) && validID(r.CollectionID) }
@@ -138,7 +155,14 @@ func (c Catalog) Validate(s State) error {
 // exact version, and directional route. No input is changed on failure.
 // Received items cannot fund outgoing moves until a later committed action.
 func (c Catalog) ApplyMoves(s State, scope Scope, expected map[Ref]uint64, moves []Move) (State, error) {
-	if len(moves) == 0 || len(moves) > 64 || len(expected) > 128 {
+	return c.ApplyEffects(s, scope, expected, moves, nil, nil, nil)
+}
+
+// ApplyEffects validates a mixed batch against one original snapshot. Newly
+// created or received items cannot fund consumes/moves in the same plan.
+// Unique IDs are allocated by trusted Core, never the addon.
+func (c Catalog) ApplyEffects(s State, scope Scope, expected map[Ref]uint64, moves []Move, creates []Create, consumes []Consume, allocate func() string) (State, error) {
+	if len(moves)+len(creates)+len(consumes) == 0 || len(moves)+len(creates)+len(consumes) > 64 || len(expected) > 128 {
 		return nil, ErrInvalid
 	}
 	if e := c.Validate(s); e != nil {
@@ -202,6 +226,94 @@ func (c Catalog) ApplyMoves(s State, scope Scope, expected map[Ref]uint64, moves
 			incoming[to] += m.Quantity
 		}
 		changed[m.From], changed[m.To] = true, true
+	}
+	var createdTotal, consumedTotal int64
+	knownIDs := map[string]bool{}
+	for _, v := range s {
+		for id := range v.Instances {
+			knownIDs[id] = true
+		}
+	}
+	// Debit only original state; all creation/consumption is per-type scoped.
+	for _, m := range consumes {
+		if !validRef(m.From) || (m.ItemType == "") == (m.InstanceID == "") || m.Quantity <= 0 {
+			return nil, ErrInvalid
+		}
+		if !scope.Read[m.From] {
+			return nil, ErrForbidden
+		}
+		if expected[m.From] == 0 {
+			return nil, ErrConflict
+		}
+		if scope.MaxQuantity < 1 || scope.MaxQuantity > 9007199254740991 || scope.MaxQuantity-consumedTotal < m.Quantity {
+			return nil, ErrInvalid
+		}
+		consumedTotal += m.Quantity
+		typ := m.ItemType
+		if m.InstanceID != "" {
+			if !validID(m.InstanceID) || m.Quantity != 1 || movedInstances[m.InstanceID] {
+				return nil, ErrInvalid
+			}
+			typ = s[m.From].Instances[m.InstanceID]
+			if typ == "" {
+				return nil, ErrInsufficient
+			}
+			if !scope.Consume[ItemAccess{m.From, typ}] {
+				return nil, ErrForbidden
+			}
+			movedInstances[m.InstanceID] = true
+			delete(next[m.From].Instances, m.InstanceID)
+		} else {
+			if !scope.Consume[ItemAccess{m.From, typ}] {
+				return nil, ErrForbidden
+			}
+			t, ok := c.Types[typ]
+			if !ok || t.Kind != Stackable {
+				return nil, ErrInvalid
+			}
+			k := stackKey{m.From, typ}
+			if s[m.From].Stacks[typ]-outgoing[k] < m.Quantity {
+				return nil, ErrInsufficient
+			}
+			outgoing[k] += m.Quantity
+		}
+		changed[m.From] = true
+	}
+	for _, m := range creates {
+		if !validRef(m.To) || !validID(m.ItemType) || m.Quantity <= 0 {
+			return nil, ErrInvalid
+		}
+		if !scope.Read[m.To] || !scope.Create[ItemAccess{m.To, m.ItemType}] {
+			return nil, ErrForbidden
+		}
+		if expected[m.To] == 0 {
+			return nil, ErrConflict
+		}
+		if scope.MaxQuantity < 1 || scope.MaxQuantity > 9007199254740991 || scope.MaxQuantity-createdTotal < m.Quantity {
+			return nil, ErrInvalid
+		}
+		createdTotal += m.Quantity
+		t, ok := c.Types[m.ItemType]
+		if !ok {
+			return nil, ErrInvalid
+		}
+		if t.Kind == Unique {
+			if m.Quantity != 1 || allocate == nil {
+				return nil, ErrInvalid
+			}
+			id := allocate()
+			if !validID(id) || knownIDs[id] {
+				return nil, ErrInvalid
+			}
+			knownIDs[id] = true
+			next[m.To].Instances[id] = m.ItemType
+		} else {
+			if m.Quantity > t.MaxStack {
+				return nil, ErrCapacity
+			}
+			incoming[stackKey{m.To, m.ItemType}] += m.Quantity
+		}
+		changed[m.To] = true
 	}
 	stackChanges := map[stackKey]bool{}
 	for k := range outgoing {

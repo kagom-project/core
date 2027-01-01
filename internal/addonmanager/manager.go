@@ -316,13 +316,13 @@ func validateManifest(manifestPath string) (Manifest, string, error) {
 // A package may request only known, distinct capability names. The host still
 // has to grant them, and registration verifies the action-level uses.
 func validTypedCapabilities(caps []string) bool {
-	if len(caps) == 0 || len(caps) > 4 {
+	if len(caps) == 0 || len(caps) > 6 {
 		return false
 	}
 	seen := map[string]bool{}
 	for _, cap := range caps {
 		switch cap {
-		case "stats.read", "stats.adjust", "collections.read", "collections.move":
+		case "stats.read", "stats.adjust", "collections.read", "collections.move", "collections.create", "collections.consume":
 		default:
 			return false
 		}
@@ -331,5 +331,5 @@ func validTypedCapabilities(caps []string) bool {
 		}
 		seen[cap] = true
 	}
-	return (!seen["stats.adjust"] || seen["stats.read"]) && (!seen["collections.move"] || seen["collections.read"])
+	return (!seen["stats.adjust"] || seen["stats.read"]) && (!(seen["collections.move"] || seen["collections.create"] || seen["collections.consume"]) || seen["collections.read"])
 }

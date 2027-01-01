@@ -116,6 +116,23 @@ func (d Definition) validateItemCollections() error {
 			}
 		}
 		for _, a := range d.Runtime.Actions {
+			names, e := uniqueNames(a.ItemEffectTypes, 64)
+			if e != nil {
+				return e
+			}
+			if len(names) > 0 {
+				if m == nil || a.MaxItemQuantity < 1 || a.MaxItemQuantity > 9007199254740991 {
+					return ErrInvalid
+				}
+				for id := range names {
+					if _, exists := m.Types[id]; !exists {
+						return ErrInvalid
+					}
+				}
+			} else if a.MaxItemQuantity != 0 {
+				return ErrInvalid
+			}
+
 			for slot, id := range a.CollectionBindings {
 				if !metadataIdentifier.MatchString(slot) || !identifier.MatchString(id) || m == nil {
 					return ErrInvalid
@@ -150,7 +167,7 @@ func migrateItemCollections(t *sqliteTx, d Definition) error {
 			return err
 		}
 	}
-	_, err = t.tx.ExecContext(t.ctx, "PRAGMA user_version=6")
+	_, err = t.tx.ExecContext(t.ctx, "PRAGMA user_version=7")
 	return err
 }
 func (t *sqliteTx) actorItemState(d Definition, actor, typ string) (collections.Catalog, collections.State, error) {

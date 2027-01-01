@@ -2,11 +2,13 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/kagom-project/addons-sdk/actioninput"
@@ -139,6 +141,10 @@ func validateRuntimeActions(d Definition, actions map[string]*registration.Actio
 			if !owners[scope.ActorBinding] || !d.ItemCollections.has(c.ActorTypes[scope.ActorBinding], c.CollectionBindings[scope.CollectionSlot]) {
 				return ErrInvalid
 			}
+		}
+		itemEffects := len(definition.CollectionCreateScope) > 0 || len(definition.CollectionConsumeScope) > 0
+		if itemEffects != (len(c.ItemEffectTypes) > 0) || (!itemEffects && c.MaxItemQuantity != 0) {
+			return ErrInvalid
 		}
 		for _, m := range definition.CollectionMoveScope {
 			if c.CollectionBindings[m.SourceCollectionSlot] == c.CollectionBindings[m.TargetCollectionSlot] {
@@ -557,6 +563,16 @@ func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput,
 					return ErrInvalid
 				}
 				snapshot = collectionSnapshot(k, v, c)
+				if bound.CanCreateCollection(ref) || bound.CanConsumeCollection(ref) {
+					for _, id := range config.ItemEffectTypes {
+						typ, ok := c.Types[id]
+						if !ok {
+							return ErrInvalid
+						}
+						snapshot.AllowedItemTypes = append(snapshot.AllowedItemTypes, &pb.ItemTypeDescriptor{ItemType: id, Unique: typ.Kind == collections.Unique, MaxQuantity: typ.MaxStack})
+					}
+				}
+
 				return nil
 			})
 		})
@@ -655,7 +671,32 @@ func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput,
 				}
 				seen, next := map[string]bool{}, map[string]Actor{}
 				var itemMoves []collections.Move
+				var itemCreates []collections.Create
+				var itemConsumes []collections.Consume
 				for _, mutation := range mutations {
+					if create := mutation.GetCreateItem(); create != nil {
+						if create.Target == nil || create.Target.ActorId != input.ActorID || !bound.CanCreateCollection(registration.CollectionRef{ActorID: create.Target.ActorId, CollectionID: create.Target.CollectionId}) || !contains(config.ItemEffectTypes, create.ItemType) {
+							return ErrPlan
+						}
+						itemCreates = append(itemCreates, collections.Create{To: collections.Ref{ActorID: create.Target.ActorId, CollectionID: create.Target.CollectionId}, ItemType: create.ItemType, Quantity: create.Quantity})
+						continue
+					}
+					if consume := mutation.GetConsumeItem(); consume != nil {
+						if consume.Source == nil || consume.Source.ActorId != input.ActorID || !bound.CanConsumeCollection(registration.CollectionRef{ActorID: consume.Source.ActorId, CollectionID: consume.Source.CollectionId}) {
+							return ErrPlan
+						}
+						op := collections.Consume{From: collections.Ref{ActorID: consume.Source.ActorId, CollectionID: consume.Source.CollectionId}, Quantity: consume.Quantity}
+						switch v := consume.Item.(type) {
+						case *pb.ConsumeItem_ItemType:
+							op.ItemType = v.ItemType
+						case *pb.ConsumeItem_InstanceId:
+							op.InstanceID = v.InstanceId
+						default:
+							return ErrPlan
+						}
+						itemConsumes = append(itemConsumes, op)
+						continue
+					}
 					if move := mutation.GetMoveItem(); move != nil {
 						if move.Source == nil || move.Target == nil || move.Quantity <= 0 {
 							return ErrPlan
@@ -710,8 +751,8 @@ func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput,
 						return err
 					}
 				}
-				if len(itemMoves) > 0 {
-					scope := collections.Scope{Read: map[collections.Ref]bool{}, Move: map[collections.Route]bool{}}
+				if len(itemMoves)+len(itemCreates)+len(itemConsumes) > 0 {
+					scope := collections.Scope{Read: map[collections.Ref]bool{}, Move: map[collections.Route]bool{}, Create: map[collections.ItemAccess]bool{}, Consume: map[collections.ItemAccess]bool{}, MaxQuantity: int64(config.MaxItemQuantity)}
 					for _, m := range itemMoves {
 						scope.Read[m.From] = bound.CanReadCollection(registration.CollectionRef{ActorID: m.From.ActorID, CollectionID: m.From.CollectionID})
 						scope.Read[m.To] = bound.CanReadCollection(registration.CollectionRef{ActorID: m.To.ActorID, CollectionID: m.To.CollectionID})
@@ -721,7 +762,14 @@ func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput,
 					for r := range expectedItems {
 						scope.Read[r] = true
 					}
-					if _, e := collections.CommitActorMoves(rpcCtx, t.tx, itemCatalog, scope, expectedItems, itemMoves, input.ActorID); e != nil {
+					for r := range expectedItems {
+						ref := registration.CollectionRef{ActorID: r.ActorID, CollectionID: r.CollectionID}
+						for _, typ := range config.ItemEffectTypes {
+							scope.Create[collections.ItemAccess{Ref: r, ItemType: typ}] = bound.CanCreateCollection(ref)
+							scope.Consume[collections.ItemAccess{Ref: r, ItemType: typ}] = bound.CanConsumeCollection(ref)
+						}
+					}
+					if _, e := collections.CommitActorEffects(rpcCtx, t.tx, itemCatalog, scope, expectedItems, itemMoves, itemCreates, itemConsumes, func() string { return "item-" + strings.ToLower(rand.Text()) }, input.ActorID); e != nil {
 						if errors.Is(e, collections.ErrConflict) {
 							return ErrConflict
 						}

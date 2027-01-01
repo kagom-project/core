@@ -23,7 +23,38 @@ func InstallSchema(ctx context.Context, tx *sql.Tx) error {
  item_type TEXT NOT NULL,
  FOREIGN KEY(actor_id,collection_id) REFERENCES item_collections(actor_id,collection_id));
  CREATE INDEX item_instances_actor ON item_instances(actor_id,collection_id);`)
+	if e != nil {
+		return e
+	}
+	return InstallInstanceHistory(ctx, tx)
+}
+
+// InstallInstanceHistory upgrades pre-lifecycle schema 6. No instances could
+// be consumed before this migration. IDs remain reserved even after deletion.
+func InstallInstanceHistory(ctx context.Context, tx *sql.Tx) error {
+	_, e := tx.ExecContext(ctx, `CREATE TABLE item_instance_ids(instance_id TEXT PRIMARY KEY);
+ INSERT INTO item_instance_ids SELECT instance_id FROM item_instances;
+ CREATE TRIGGER item_id_history_no_delete BEFORE DELETE ON item_instance_ids BEGIN SELECT RAISE(ABORT,'instance identity cannot be reused'); END;
+ CREATE TRIGGER item_id_history_no_update BEFORE UPDATE ON item_instance_ids BEGIN SELECT RAISE(ABORT,'instance identity is immutable'); END;`)
 	return e
+}
+func recordNewIDs(ctx context.Context, tx *sql.Tx, before, after State) error {
+	old := map[string]bool{}
+	for _, v := range before {
+		for id := range v.Instances {
+			old[id] = true
+		}
+	}
+	for _, v := range after {
+		for id := range v.Instances {
+			if !old[id] {
+				if _, e := tx.ExecContext(ctx, "INSERT INTO item_instance_ids(instance_id) VALUES(?)", id); e != nil {
+					return e
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // Bootstrap is only for an empty newly migrated ledger with a trusted catalog
@@ -43,6 +74,9 @@ func Bootstrap(ctx context.Context, tx *sql.Tx, c Catalog, s State) error {
 		if _, e := tx.ExecContext(ctx, "INSERT INTO item_collections VALUES(?,?,?)", r.ActorID, r.CollectionID, strconv.FormatUint(v.Version, 10)); e != nil {
 			return e
 		}
+	}
+	if e := recordNewIDs(ctx, tx, nil, s); e != nil {
+		return e
 	}
 	return insertEntries(ctx, tx, s)
 }
@@ -168,6 +202,9 @@ func CreateActor(ctx context.Context, tx *sql.Tx, c Catalog, s State, actor stri
 			return e
 		}
 	}
+	if e := recordNewIDs(ctx, tx, nil, s); e != nil {
+		return e
+	}
 	return insertEntries(ctx, tx, s)
 }
 func insertEntries(ctx context.Context, tx *sql.Tx, s State) error {
@@ -191,7 +228,7 @@ func insertEntries(ctx context.Context, tx *sql.Tx, s State) error {
 // that same transaction and roll it back on any failure. The savepoint also
 // prevents a partially applied move from surviving a failed item adapter call.
 func CommitMoves(ctx context.Context, tx *sql.Tx, c Catalog, scope Scope, expected map[Ref]uint64, moves []Move) (out State, err error) {
-	return commitMoves(ctx, tx, c, scope, expected, moves, "")
+	return commitEffects(ctx, tx, c, scope, expected, moves, nil, nil, nil, "")
 }
 
 // CommitActorMoves is the owner-only execution path. It validates the actor's
@@ -205,14 +242,25 @@ func CommitActorMoves(ctx context.Context, tx *sql.Tx, c Catalog, scope Scope, e
 			return nil, ErrForbidden
 		}
 	}
-	return commitMoves(ctx, tx, c, scope, expected, moves, actor)
+	return commitEffects(ctx, tx, c, scope, expected, moves, nil, nil, nil, actor)
 }
-func commitMoves(ctx context.Context, tx *sql.Tx, c Catalog, scope Scope, expected map[Ref]uint64, moves []Move, actor string) (out State, err error) {
+func CommitActorEffects(ctx context.Context, tx *sql.Tx, c Catalog, scope Scope, expected map[Ref]uint64, moves []Move, creates []Create, consumes []Consume, allocate func() string, actor string) (State, error) {
+	if !validID(actor) {
+		return nil, ErrInvalid
+	}
+	for r := range c.Limits {
+		if r.ActorID != actor {
+			return nil, ErrForbidden
+		}
+	}
+	return commitEffects(ctx, tx, c, scope, expected, moves, creates, consumes, allocate, actor)
+}
+func commitEffects(ctx context.Context, tx *sql.Tx, c Catalog, scope Scope, expected map[Ref]uint64, moves []Move, creates []Create, consumes []Consume, allocate func() string, actor string) (out State, err error) {
 	before, e := load(ctx, tx, actor)
 	if e != nil {
 		return nil, e
 	}
-	next, e := c.ApplyMoves(before, scope, expected, moves)
+	next, e := c.ApplyEffects(before, scope, expected, moves, creates, consumes, allocate)
 	if e != nil {
 		return nil, e
 	}
@@ -234,6 +282,9 @@ func commitMoves(ctx context.Context, tx *sql.Tx, c Catalog, scope Scope, expect
 			_, _ = tx.ExecContext(context.Background(), "RELEASE kagom_item_moves")
 		}
 	}()
+	if e = recordNewIDs(ctx, tx, before, next); e != nil {
+		return nil, e
+	}
 	for r, v := range changed {
 		result, e := tx.ExecContext(ctx, "UPDATE item_collections SET version=? WHERE actor_id=? AND collection_id=? AND version=?", strconv.FormatUint(v.Version, 10), r.ActorID, r.CollectionID, strconv.FormatUint(before[r].Version, 10))
 		if e != nil {

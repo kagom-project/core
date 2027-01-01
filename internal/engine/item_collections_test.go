@@ -45,7 +45,7 @@ func TestItemCollectionBootstrapAndNewActor(t *testing.T) {
 		t.Fatal(e)
 	}
 	var version int
-	if e = s.db.QueryRow("PRAGMA user_version").Scan(&version); e != nil || version != 6 {
+	if e = s.db.QueryRow("PRAGMA user_version").Scan(&version); e != nil || version != 7 {
 		t.Fatal(version, e)
 	}
 	get := func(s *SQLiteStore, actor string) collections.State {
