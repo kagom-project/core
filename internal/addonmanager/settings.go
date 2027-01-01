@@ -62,8 +62,8 @@ func (s *Settings) Start(ctx context.Context, manifestPath string, granted []str
 	if err != nil {
 		return nil, err
 	}
-	if manifest.ProtocolVersion != "2" {
-		return nil, errors.New("managed settings require protocol 2")
+	if manifest.ProtocolVersion != "2" || len(manifest.Requires) != 0 {
+		return nil, errors.New("managed single-addon settings require protocol 2 without dependencies")
 	}
 	return startValidated(ctx, manifest, executable, execution.Policy{Enabled: enabled, Granted: granted})
 }

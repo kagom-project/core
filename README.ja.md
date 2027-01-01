@@ -8,7 +8,7 @@
 
 ## 構成
 
-- `player`：実験的なサーバー側Go組み込みAPI（型付きAddon一つ）。
+- `player`：実験的なサーバー側Go組み込みAPI（型付きAddon構成）。
 - `internal/engine`：Actor状態、冪等性、効果検証、SQLite、公開処理。
 - `internal/addonmanager`、`internal/execution`：独立アドオン導入、実行、古い実行結果の拒否。
 - `internal/identity`、`internal/passkey`、`internal/outbox`：認証と配信。
@@ -28,11 +28,13 @@ go build ./cmd/...
 
 ## ゲームへのCoreの組み込み
 
-別のGoモジュールから `github.com/kagom-project/core/player` をインポートし、確認済みのバージョンに固定する。Linuxで `player.Open` に専用データディレクトリ、ゲーム定義Reader、検証済みプロトコルv2のAddonマニフェスト、ホストが明示的に許可する権限を渡す。HTTP/UIはゲーム側の責務で、`CompleteVerifiedLogin` の前にホストがIdPの証明を検証すること（ブラウザへ直接公開しない）。Actor作成・公開範囲・リクエスト再送・Action検証・確定はCoreが担当する。`State` で有効リビジョンと復旧epochを取得し、認証済みセッショントークンで `CreateActor`、`Targets`、`Execute`、`Lookup` を呼ぶ。リクエストが完了してから `Close` する。同じデータディレクトリで複数Coreを稼働させない。バックアップ復元時も運用DBとゲームDBを分離する。このα APIは型付きAddon一つと既存の移行期定義に対応し、任意の信頼できないプラグインや本番HTTP認証を提供するものではない。
+別のGoモジュールから `github.com/kagom-project/core/player` をインポートし、確認済みのバージョンに固定する。Linuxで `player.Open` に専用データディレクトリ、ゲーム定義Reader、検証済みプロトコルv2のAddonマニフェスト、ホストが明示的に許可する権限を渡す。HTTP/UIはゲーム側の責務で、`CompleteVerifiedLogin` の前にホストがIdPの証明を検証すること（ブラウザへ直接公開しない）。Actor作成・公開範囲・リクエスト再送・Action検証・確定はCoreが担当する。`State` で有効リビジョンと復旧epochを取得し、認証済みセッショントークンで `CreateActor`、`Targets`、`Execute`、`Lookup` を呼ぶ。リクエストが完了してから `Close` する。同じデータディレクトリで複数Coreを稼働させない。バックアップ復元時も運用DBとゲームDBを分離する。このα APIは型付きAddon構成と既存の移行期定義に対応し、任意の信頼できないプラグインや本番HTTP認証を提供するものではない。
+
+ゲーム側の明示的なAddon構成は `OpenSet` を利用する。[公式Addonの構成](docs/addon-composition.ja.md)を参照。
 
 ## 範囲と互換性
 
-CoreはSDKに依存し、公式AddonのGoパッケージには依存しない。現在のDefinitionとCLIデモにはCombat互換の移行コードが残る。個人ゲーム、そのブラウザ画面・素材・メンテナンスUIは含めない。実験的なPlayer組み込みAPIを提供する。汎用定義モデル、複数Addonの統合、Studioは後続作業であり、単独で完全なプレイヤーサーバーを提供する段階ではない。
+CoreはSDKに依存し、公式AddonのGoパッケージには依存しない。現在のDefinitionとCLIデモにはCombat互換の移行コードが残る。個人ゲーム、そのブラウザ画面・素材・メンテナンスUIは含めない。実験的なPlayer組み込みAPIを提供する。汎用定義モデル、動的Addon調停、Studioは後続作業であり、単独で完全なプレイヤーサーバーを提供する段階ではない。
 
 プレリリース開発中。ソース公開自体はライセンスの許諾を意味しない。ライセンスは未選定。
 
