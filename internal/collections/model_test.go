@@ -16,8 +16,8 @@ var store = Ref{"actor-a", "storage"}
 var other = Ref{"actor-b", "bag"}
 
 func fixture() (Catalog, State, Scope, map[Ref]uint64) {
-	c := Catalog{Types: map[string]ItemType{"ore": {Stackable, 10}, "herb": {Stackable, 4}, "blade": {Unique, 0}}, Limits: map[Ref]Limit{bag: {3}, store: {3}, other: {2}}}
-	s := State{bag: {1, map[string]int64{"ore": 7}, map[string]string{"blade-a": "blade", "blade-b": "blade"}}, store: {2, map[string]int64{"ore": 3}, map[string]string{}}, other: {1, map[string]int64{}, map[string]string{}}}
+	c := Catalog{Types: map[string]ItemType{"ore": {Kind: Stackable, MaxStack: 10}, "herb": {Kind: Stackable, MaxStack: 4}, "blade": {Kind: Unique}}, Limits: map[Ref]Limit{bag: {3}, store: {3}, other: {2}}}
+	s := State{bag: {Version: 1, Stacks: map[string]int64{"ore": 7}, Instances: map[string]string{"blade-a": "blade", "blade-b": "blade"}}, store: {Version: 2, Stacks: map[string]int64{"ore": 3}, Instances: map[string]string{}}, other: {Version: 1, Stacks: map[string]int64{}, Instances: map[string]string{}}}
 	scope := Scope{Read: map[Ref]bool{bag: true, store: true}, Move: map[Route]bool{{bag, store}: true, {store, bag}: true}}
 	return c, s, scope, map[Ref]uint64{bag: 1, store: 2}
 }

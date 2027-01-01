@@ -17,9 +17,15 @@ type ItemCollectionModel struct {
 	Types            map[string]ItemTypeModel                 `json:"types"`
 	ActorCollections map[string]map[string]CollectionTemplate `json:"actorCollections"`
 }
+type AttributeModel struct {
+	Min     configjson.Integer `json:"min"`
+	Max     configjson.Integer `json:"max"`
+	Initial configjson.Integer `json:"initial"`
+}
 type ItemTypeModel struct {
-	Kind     collections.ItemKind `json:"kind"`
-	MaxStack configjson.Integer   `json:"maxStack"`
+	Attributes map[string]AttributeModel `json:"attributes,omitempty"`
+	Kind       collections.ItemKind      `json:"kind"`
+	MaxStack   configjson.Integer        `json:"maxStack"`
 }
 type CollectionTemplate struct {
 	MaxEntries int                           `json:"maxEntries"`
@@ -32,6 +38,10 @@ func (m *ItemCollectionModel) clone() *ItemCollectionModel {
 		return nil
 	}
 	out := &ItemCollectionModel{Types: maps.Clone(m.Types), ActorCollections: map[string]map[string]CollectionTemplate{}}
+	for id, t := range out.Types {
+		t.Attributes = maps.Clone(t.Attributes)
+		out.Types[id] = t
+	}
 	for actor, sets := range m.ActorCollections {
 		cloned := map[string]CollectionTemplate{}
 		for id, t := range sets {
@@ -49,7 +59,11 @@ func (m *ItemCollectionModel) catalog(actor, typ string) collections.Catalog {
 		return c
 	}
 	for id, t := range m.Types {
-		c.Types[id] = collections.ItemType{Kind: t.Kind, MaxStack: int64(t.MaxStack)}
+		attrs := map[string]collections.AttributeDefinition{}
+		for name, a := range t.Attributes {
+			attrs[name] = collections.AttributeDefinition{Min: int64(a.Min), Max: int64(a.Max), Initial: int64(a.Initial)}
+		}
+		c.Types[id] = collections.ItemType{Kind: t.Kind, MaxStack: int64(t.MaxStack), Attributes: attrs}
 	}
 	for id, t := range m.ActorCollections[typ] {
 		c.Limits[collections.Ref{ActorID: actor, CollectionID: id}] = collections.Limit{MaxEntries: t.MaxEntries}
@@ -67,7 +81,13 @@ func (m *ItemCollectionModel) initial(actor, typ string, unique func() string) c
 			v.Stacks[key] = int64(n)
 		}
 		for _, key := range t.Instances {
-			v.Instances[unique()] = key
+			iid := unique()
+			v.Instances[iid] = key
+			attrs := map[string]int64{}
+			for name, a := range m.Types[key].Attributes {
+				attrs[name] = int64(a.Initial)
+			}
+			v.SetAttributes(iid, attrs)
 		}
 		s[collections.Ref{ActorID: actor, CollectionID: id}] = v
 	}
@@ -133,6 +153,28 @@ func (d Definition) validateItemCollections() error {
 				return ErrInvalid
 			}
 
+			if len(a.ItemUpdateAttributes) > 0 {
+				if m == nil || len(a.ItemUpdateAttributes) > 64 || a.MaxAttributeDelta < 1 || a.MaxAttributeDelta > 9007199254740991 {
+					return ErrInvalid
+				}
+				for typ, attrs := range a.ItemUpdateAttributes {
+					td, ok := m.Types[typ]
+					if !ok || td.Kind != collections.Unique || len(attrs) == 0 {
+						return ErrInvalid
+					}
+					names, e := uniqueNames(attrs, 16)
+					if e != nil {
+						return e
+					}
+					for name := range names {
+						if _, ok := td.Attributes[name]; !ok {
+							return ErrInvalid
+						}
+					}
+				}
+			} else if a.MaxAttributeDelta != 0 {
+				return ErrInvalid
+			}
 			for slot, id := range a.CollectionBindings {
 				if !metadataIdentifier.MatchString(slot) || !identifier.MatchString(id) || m == nil {
 					return ErrInvalid
@@ -167,7 +209,7 @@ func migrateItemCollections(t *sqliteTx, d Definition) error {
 			return err
 		}
 	}
-	_, err = t.tx.ExecContext(t.ctx, "PRAGMA user_version=7")
+	_, err = t.tx.ExecContext(t.ctx, "PRAGMA user_version=8")
 	return err
 }
 func (t *sqliteTx) actorItemState(d Definition, actor, typ string) (collections.Catalog, collections.State, error) {
@@ -190,7 +232,12 @@ func collectionSnapshot(ref collections.Ref, v collections.Collection, c collect
 		p.Stacks = append(p.Stacks, &pb.ItemStack{ItemType: id, Quantity: n, MaxQuantity: c.Types[id].MaxStack})
 	}
 	for id, typ := range v.Instances {
-		p.Instances = append(p.Instances, &pb.ItemInstance{InstanceId: id, ItemType: typ})
+		inst := &pb.ItemInstance{InstanceId: id, ItemType: typ}
+		for name, n := range v.Attributes[id] {
+			inst.Attributes = append(inst.Attributes, &pb.InstanceAttribute{AttributeId: name, Value: n})
+		}
+		sort.Slice(inst.Attributes, func(i, j int) bool { return inst.Attributes[i].AttributeId < inst.Attributes[j].AttributeId })
+		p.Instances = append(p.Instances, inst)
 	}
 	sort.Slice(p.Stacks, func(i, j int) bool { return p.Stacks[i].ItemType < p.Stacks[j].ItemType })
 	sort.Slice(p.Instances, func(i, j int) bool { return p.Instances[i].InstanceId < p.Instances[j].InstanceId })
@@ -199,8 +246,9 @@ func collectionSnapshot(ref collections.Ref, v collections.Collection, c collect
 
 // Only owner-visible collection IDs are projected into player JSON.
 type CollectionView struct {
-	Stacks    map[string]configjson.Integer `json:"stacks"`
-	Instances map[string]string             `json:"instances"`
+	Attributes map[string]map[string]configjson.Integer `json:"attributes,omitempty"`
+	Stacks     map[string]configjson.Integer            `json:"stacks"`
+	Instances  map[string]string                        `json:"instances"`
 }
 
 func (t *sqliteTx) projectCollections(d Definition, a *PublicActor, owned bool) error {
@@ -224,6 +272,16 @@ func (t *sqliteTx) projectCollections(d Definition, a *PublicActor, owned bool) 
 		out := CollectionView{Stacks: map[string]configjson.Integer{}, Instances: maps.Clone(v.Instances)}
 		for item, n := range v.Stacks {
 			out.Stacks[item] = configjson.Integer(n)
+		}
+		if len(v.Attributes) > 0 {
+			out.Attributes = map[string]map[string]configjson.Integer{}
+			for iid, attrs := range v.Attributes {
+				values := map[string]configjson.Integer{}
+				for name, n := range attrs {
+					values[name] = configjson.Integer(n)
+				}
+				out.Attributes[iid] = values
+			}
 		}
 		a.Collections[id] = out
 	}

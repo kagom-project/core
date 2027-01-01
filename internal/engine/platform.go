@@ -146,6 +146,9 @@ func validateRuntimeActions(d Definition, actions map[string]*registration.Actio
 		if itemEffects != (len(c.ItemEffectTypes) > 0) || (!itemEffects && c.MaxItemQuantity != 0) {
 			return ErrInvalid
 		}
+		if (len(definition.CollectionUpdateScope) > 0) != (len(c.ItemUpdateAttributes) > 0) {
+			return ErrInvalid
+		}
 		for _, m := range definition.CollectionMoveScope {
 			if c.CollectionBindings[m.SourceCollectionSlot] == c.CollectionBindings[m.TargetCollectionSlot] {
 				return ErrInvalid
@@ -673,7 +676,15 @@ func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput,
 				var itemMoves []collections.Move
 				var itemCreates []collections.Create
 				var itemConsumes []collections.Consume
+				var itemUpdates []collections.AdjustAttribute
 				for _, mutation := range mutations {
+					if update := mutation.GetAdjustInstanceAttribute(); update != nil {
+						if update.Target == nil || update.Target.ActorId != input.ActorID || !bound.CanUpdateCollection(registration.CollectionRef{ActorID: update.Target.ActorId, CollectionID: update.Target.CollectionId}) {
+							return ErrPlan
+						}
+						itemUpdates = append(itemUpdates, collections.AdjustAttribute{Target: collections.Ref{ActorID: update.Target.ActorId, CollectionID: update.Target.CollectionId}, InstanceID: update.InstanceId, AttributeID: update.AttributeId, Delta: update.Delta})
+						continue
+					}
 					if create := mutation.GetCreateItem(); create != nil {
 						if create.Target == nil || create.Target.ActorId != input.ActorID || !bound.CanCreateCollection(registration.CollectionRef{ActorID: create.Target.ActorId, CollectionID: create.Target.CollectionId}) || !contains(config.ItemEffectTypes, create.ItemType) {
 							return ErrPlan
@@ -751,8 +762,8 @@ func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput,
 						return err
 					}
 				}
-				if len(itemMoves)+len(itemCreates)+len(itemConsumes) > 0 {
-					scope := collections.Scope{Read: map[collections.Ref]bool{}, Move: map[collections.Route]bool{}, Create: map[collections.ItemAccess]bool{}, Consume: map[collections.ItemAccess]bool{}, MaxQuantity: int64(config.MaxItemQuantity)}
+				if len(itemMoves)+len(itemCreates)+len(itemConsumes)+len(itemUpdates) > 0 {
+					scope := collections.Scope{Read: map[collections.Ref]bool{}, Move: map[collections.Route]bool{}, Create: map[collections.ItemAccess]bool{}, Consume: map[collections.ItemAccess]bool{}, MaxQuantity: int64(config.MaxItemQuantity), Update: map[collections.AttributeAccess]bool{}, MaxAttributeDelta: int64(config.MaxAttributeDelta)}
 					for _, m := range itemMoves {
 						scope.Read[m.From] = bound.CanReadCollection(registration.CollectionRef{ActorID: m.From.ActorID, CollectionID: m.From.CollectionID})
 						scope.Read[m.To] = bound.CanReadCollection(registration.CollectionRef{ActorID: m.To.ActorID, CollectionID: m.To.CollectionID})
@@ -764,12 +775,17 @@ func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput,
 					}
 					for r := range expectedItems {
 						ref := registration.CollectionRef{ActorID: r.ActorID, CollectionID: r.CollectionID}
+						for typ, attrs := range config.ItemUpdateAttributes {
+							for _, name := range attrs {
+								scope.Update[collections.AttributeAccess{Ref: r, ItemType: typ, AttributeID: name}] = bound.CanUpdateCollection(ref)
+							}
+						}
 						for _, typ := range config.ItemEffectTypes {
 							scope.Create[collections.ItemAccess{Ref: r, ItemType: typ}] = bound.CanCreateCollection(ref)
 							scope.Consume[collections.ItemAccess{Ref: r, ItemType: typ}] = bound.CanConsumeCollection(ref)
 						}
 					}
-					if _, e := collections.CommitActorEffects(rpcCtx, t.tx, itemCatalog, scope, expectedItems, itemMoves, itemCreates, itemConsumes, func() string { return "item-" + strings.ToLower(rand.Text()) }, input.ActorID); e != nil {
+					if _, e := collections.CommitActorEffects(rpcCtx, t.tx, itemCatalog, scope, expectedItems, itemMoves, itemCreates, itemConsumes, func() string { return "item-" + strings.ToLower(rand.Text()) }, input.ActorID, itemUpdates...); e != nil {
 						if errors.Is(e, collections.ErrConflict) {
 							return ErrConflict
 						}

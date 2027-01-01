@@ -45,3 +45,5 @@ sh scripts/verify-integration.sh
 ```
 
 The script independently resolves the pinned official Combat module (v0.1.0-alpha.1), builds synthetic test packages in a temporary directory, and verifies real UDS/gRPC action handling, persistence, installation, upgrades and recovery. Use KAGOM_COMBAT_SOURCE only to test an explicit local checkout. No private game files or live database are needed.
+
+Unique item types can declare up to 16 bounded integer attributes (min, max, initial). Schema 8 stores them with immutable item identities, preserves values on movement and removes them on consumption. An explicit collections.update grant plus itemUpdateAttributes (type to allowed attribute IDs) and maxAttributeDelta bound the total absolute adjustment per plan. Only Core commits, including associated stat and item effects. Catalog changes on an existing game still require a separate migration.

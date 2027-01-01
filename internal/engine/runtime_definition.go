@@ -21,16 +21,18 @@ type RuntimeDefinition struct {
 var metadataIdentifier = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,127}$`)
 
 type ActionConfig struct {
-	ConfigID           string               `json:"configId"`
-	ActorTypes         map[string]string    `json:"actorTypes"`
-	ItemEffectTypes    []string             `json:"itemEffectTypes,omitempty"`
-	MaxItemQuantity    configjson.Integer   `json:"maxItemQuantity,omitempty"`
-	CollectionBindings map[string]string    `json:"collectionBindings,omitempty"`
-	StatBindings       map[string]string    `json:"statBindings"`
-	Rules              json.RawMessage      `json:"rules"`
-	Outcomes           []string             `json:"outcomes"`
-	Rejections         []string             `json:"rejections"`
-	Events             map[string]EventRule `json:"events"`
+	ItemUpdateAttributes map[string][]string  `json:"itemUpdateAttributes,omitempty"`
+	MaxAttributeDelta    configjson.Integer   `json:"maxAttributeDelta,omitempty"`
+	ConfigID             string               `json:"configId"`
+	ActorTypes           map[string]string    `json:"actorTypes"`
+	ItemEffectTypes      []string             `json:"itemEffectTypes,omitempty"`
+	MaxItemQuantity      configjson.Integer   `json:"maxItemQuantity,omitempty"`
+	CollectionBindings   map[string]string    `json:"collectionBindings,omitempty"`
+	StatBindings         map[string]string    `json:"statBindings"`
+	Rules                json.RawMessage      `json:"rules"`
+	Outcomes             []string             `json:"outcomes"`
+	Rejections           []string             `json:"rejections"`
+	Events               map[string]EventRule `json:"events"`
 }
 type EventRule struct {
 	Schema      json.RawMessage   `json:"schema"`
@@ -52,6 +54,10 @@ func cloneRuntime(d *RuntimeDefinition) *RuntimeDefinition {
 		c.ActorTypes = maps.Clone(c.ActorTypes)
 		c.StatBindings = maps.Clone(c.StatBindings)
 		c.CollectionBindings = maps.Clone(c.CollectionBindings)
+		c.ItemUpdateAttributes = maps.Clone(c.ItemUpdateAttributes)
+		for typ, attrs := range c.ItemUpdateAttributes {
+			c.ItemUpdateAttributes[typ] = append([]string(nil), attrs...)
+		}
 		c.ItemEffectTypes = append([]string(nil), c.ItemEffectTypes...)
 		c.Rules = append([]byte(nil), c.Rules...)
 		c.Outcomes = append([]string(nil), c.Outcomes...)

@@ -34,7 +34,7 @@ func TestVersionSixItemHistoryMigration(t *testing.T) {
 		return out
 	}
 	before := get(s)
-	if _, e = s.db.Exec("DROP TABLE item_instance_ids; PRAGMA user_version=6"); e != nil {
+	if _, e = s.db.Exec("ALTER TABLE item_instances DROP COLUMN attributes_json; DROP TABLE item_instance_ids; PRAGMA user_version=6"); e != nil {
 		t.Fatal(e)
 	}
 	if e = s.Close(); e != nil {
@@ -49,7 +49,7 @@ func TestVersionSixItemHistoryMigration(t *testing.T) {
 		t.Fatal("migration changed inventory")
 	}
 	var version, history, instances int
-	if e = s.db.QueryRow("PRAGMA user_version").Scan(&version); e != nil || version != 7 {
+	if e = s.db.QueryRow("PRAGMA user_version").Scan(&version); e != nil || version != 8 {
 		t.Fatal(version, e)
 	}
 	if e = s.db.QueryRow("SELECT count(*) FROM item_instance_ids").Scan(&history); e != nil {

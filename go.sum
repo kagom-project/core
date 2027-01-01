@@ -36,6 +36,8 @@ github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs
 github.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
 github.com/kagom-project/addons-sdk v0.1.0-alpha.1.0.20270101021504-4b700a3c7f34 h1:NFvywQ0nVhJu6V1/o6uSEFlNeiUFj9e9jPdraZ6ceuM=
 github.com/kagom-project/addons-sdk v0.1.0-alpha.1.0.20270101021504-4b700a3c7f34/go.mod h1:sCaD1MbS+C6fhBYFUse2HWcBKmY5muyBiqMj/juc9uU=
+github.com/kagom-project/addons-sdk v0.1.0-alpha.1.0.20270101032115-d5b058531acb h1:JCEmjKHIJqdlHgl/olWK13FjvX0Wr2LzwymmYFRIih4=
+github.com/kagom-project/addons-sdk v0.1.0-alpha.1.0.20270101032115-d5b058531acb/go.mod h1:sCaD1MbS+C6fhBYFUse2HWcBKmY5muyBiqMj/juc9uU=
 github.com/mattn/go-isatty v0.0.24 h1:tGZZoVgT/KiqK1c8ocVLeDS8BSWMRd47J3Lbz7vsReI=
 github.com/mattn/go-isatty v0.0.24/go.mod h1:nMCL3Zebbrt45jsMDgnfIwz6ydEQApk5oEI3HqDio6A=
 github.com/ncruces/go-strftime v1.0.0 h1:HMFp8mLCTPp341M/ZnA4qaf7ZlsbTc+miZjCLOFAw7w=

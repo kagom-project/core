@@ -322,7 +322,7 @@ func validTypedCapabilities(caps []string) bool {
 	seen := map[string]bool{}
 	for _, cap := range caps {
 		switch cap {
-		case "stats.read", "stats.adjust", "collections.read", "collections.move", "collections.create", "collections.consume":
+		case "stats.read", "stats.adjust", "collections.read", "collections.move", "collections.create", "collections.consume", "collections.update":
 		default:
 			return false
 		}
@@ -331,5 +331,5 @@ func validTypedCapabilities(caps []string) bool {
 		}
 		seen[cap] = true
 	}
-	return (!seen["stats.adjust"] || seen["stats.read"]) && (!(seen["collections.move"] || seen["collections.create"] || seen["collections.consume"]) || seen["collections.read"])
+	return (!seen["stats.adjust"] || seen["stats.read"]) && (!(seen["collections.move"] || seen["collections.create"] || seen["collections.consume"] || seen["collections.update"]) || seen["collections.read"])
 }
