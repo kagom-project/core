@@ -57,6 +57,7 @@ type Definition struct {
 	Cost              combatconfig.Integer `json:"cost"`
 	Damage            combatconfig.Integer `json:"damage"`
 	ActorModel        *ActorModel          `json:"actorModel,omitempty"`
+	ItemCollections   *ItemCollectionModel `json:"itemCollections,omitempty"`
 	Runtime           *RuntimeDefinition   `json:"runtime,omitempty"`
 	DevAttackProfiles *DevAttackProfiles   `json:"devAttackProfiles,omitempty"`
 }
@@ -127,7 +128,10 @@ func (d Definition) Validate() error {
 	if err := d.EffectiveActorModel().validate(d); err != nil {
 		return err
 	}
-	return d.Runtime.validate(d.EffectiveActorModel())
+	if err := d.Runtime.validate(d.EffectiveActorModel()); err != nil {
+		return err
+	}
+	return d.validateItemCollections()
 }
 
 func (d Definition) rules() combatconfig.Rules {

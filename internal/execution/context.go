@@ -25,12 +25,14 @@ var (
 
 // Spec contains only Core-owned bindings and a short-transaction reader.
 type Spec struct {
-	Request   *pb.ExecuteActionRequest
-	ConfigID  string
-	Stats     map[string]string
-	Initial   []*pb.ActorSnapshot
-	Read      func(context.Context, string, []string) (*pb.ActorSnapshot, error)
-	Authorize func(context.Context) error
+	Request        *pb.ExecuteActionRequest
+	ConfigID       string
+	Stats          map[string]string
+	Collections    map[string]string
+	Initial        []*pb.ActorSnapshot
+	Read           func(context.Context, string, []string) (*pb.ActorSnapshot, error)
+	ReadCollection func(context.Context, registration.CollectionRef) (*pb.CollectionSnapshot, error)
+	Authorize      func(context.Context) error
 }
 type Runtime interface {
 	OpenExecution(context.Context, Spec) (*Attempt, error)
@@ -52,18 +54,20 @@ type Hub struct {
 	attempts map[string]*Attempt
 }
 type Attempt struct {
-	mu                sync.Mutex
-	hub               *Hub
-	ctx               context.Context
-	handle            string
-	binding           registration.Binding
-	request           *pb.ExecuteActionRequest
-	read              func(context.Context, string, []string) (*pb.ActorSnapshot, error)
-	authorize         func(context.Context) error
-	dependencies      map[string]uint64 // zero means a normal absence
-	inflight, queries int
-	closed            bool
-	failure           error
+	mu                     sync.Mutex
+	hub                    *Hub
+	ctx                    context.Context
+	handle                 string
+	binding                registration.Binding
+	request                *pb.ExecuteActionRequest
+	read                   func(context.Context, string, []string) (*pb.ActorSnapshot, error)
+	readCollection         func(context.Context, registration.CollectionRef) (*pb.CollectionSnapshot, error)
+	collectionDependencies map[registration.CollectionRef]uint64
+	authorize              func(context.Context) error
+	dependencies           map[string]uint64 // zero means a normal absence
+	inflight, queries      int
+	closed                 bool
+	failure                error
 }
 
 func NewHub(token string, actions map[string]*registration.Action, policy Policy) *Hub {
@@ -171,7 +175,7 @@ func (h *Hub) Open(ctx context.Context, spec Spec) (*Attempt, error) {
 	if _, ok := ctx.Deadline(); !ok || spec.ConfigID == "" || h.actions[spec.Request.ActionId].ConfigID() != spec.ConfigID {
 		return nil, ErrInvalid
 	}
-	bound, err := h.actions[spec.Request.ActionId].Bind(spec.Request.ActorId, spec.Request.ParametersJson, spec.Stats)
+	bound, err := h.actions[spec.Request.ActionId].BindCollections(spec.Request.ActorId, spec.Request.ParametersJson, spec.Stats, spec.Collections)
 	if err != nil {
 		return nil, err
 	}
@@ -180,18 +184,25 @@ func (h *Hub) Open(ctx context.Context, spec Spec) (*Attempt, error) {
 	req.Actors = nil
 	req.ActorBindings = nil
 	req.StatBindings = nil
+	req.CollectionBindings = nil
+	if len(bound.Collections) > 0 && spec.ReadCollection == nil {
+		return nil, ErrInvalid
+	}
 	if spec.Authorize != nil {
 		if err := spec.Authorize(ctx); err != nil {
 			return nil, err
 		}
 	}
-	a := &Attempt{hub: h, ctx: ctx, handle: rand.Text(), binding: bound, request: req, read: spec.Read, authorize: spec.Authorize, dependencies: map[string]uint64{}}
+	a := &Attempt{hub: h, ctx: ctx, handle: rand.Text(), binding: bound, request: req, read: spec.Read, authorize: spec.Authorize, dependencies: map[string]uint64{}, readCollection: spec.ReadCollection, collectionDependencies: map[registration.CollectionRef]uint64{}}
 	req.ContextHandle = a.handle
 	for name, id := range bound.Actors {
 		req.ActorBindings = append(req.ActorBindings, &pb.ResolvedActorBinding{Name: name, ActorId: id})
 	}
 	for name, id := range bound.Stats {
 		req.StatBindings = append(req.StatBindings, &pb.ResolvedStatBinding{Name: name, StatId: id})
+	}
+	for name, id := range bound.Collections {
+		req.CollectionBindings = append(req.CollectionBindings, &pb.ResolvedCollectionBinding{Name: name, CollectionId: id})
 	}
 	for _, s := range spec.Initial {
 		if s == nil || s.ActorId == "" || s.Version == 0 {
@@ -236,6 +247,14 @@ func (a *Attempt) CloseReads() error {
 // Commit serializes process invalidation with Core's final DB transaction.
 // The callback must not make RPCs or invoke an addon.
 func (a *Attempt) Commit(f func(map[string]uint64) error) error {
+	return a.CommitWithCollections(func(deps map[string]uint64, collections map[registration.CollectionRef]uint64) error {
+		if len(collections) > 0 || len(a.binding.Collections) > 0 {
+			return ErrInvalid
+		}
+		return f(deps)
+	})
+}
+func (a *Attempt) CommitWithCollections(f func(map[string]uint64, map[registration.CollectionRef]uint64) error) error {
 	a.hub.mu.Lock()
 	defer a.hub.mu.Unlock()
 	a.mu.Lock()
@@ -250,7 +269,11 @@ func (a *Attempt) Commit(f func(map[string]uint64) error) error {
 	for id, v := range a.dependencies {
 		deps[id] = v
 	}
-	return f(deps)
+	collections := map[registration.CollectionRef]uint64{}
+	for ref, v := range a.collectionDependencies {
+		collections[ref] = v
+	}
+	return f(deps, collections)
 }
 
 type getParameters struct {
@@ -331,6 +354,9 @@ func (h *Hub) Query(ctx context.Context, r *pb.QueryRequest) (*pb.QueryResponse,
 			h.mu.Unlock()
 			return nil, status.Error(codes.PermissionDenied, "execution no longer authorized")
 		}
+	}
+	if r.QueryId == "core.collection.get" {
+		return h.queryCollectionLocked(ctx, a, r)
 	}
 	id, stats, err := resolve(a.binding, r.ParametersJson)
 	if r.QueryId != "core.actor.get" || err != nil || a.queries >= 32 {

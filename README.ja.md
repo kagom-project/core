@@ -47,3 +47,5 @@ sh scripts/verify-integration.sh
 ```
 
 固定した公式Combatモジュール（v0.1.0-alpha.1）を独立して取得し、一時ディレクトリに合成テスト用配布物をビルドして、実UDS/gRPC操作、永続化、導入、更新、復旧を検証する。ローカル開発版を明示的に検証する場合のみKAGOM_COMBAT_SOURCEを指定する。個人ゲームのファイルや本番DBは不要。
+
+固有アイテム型に最大16個の整数属性（min、max、initial）を定義できる。DBスキーマ8では個体IDに属性を保持し、移動時に維持、消費時に破棄する。collections.update権限、itemUpdateAttributes（型ごとの許可属性）、maxAttributeDelta（計画内の絶対変化量合計）で制限する。通貨・素材を含む確定はCoreのみが行う。既存ゲームの型定義変更には別途移行が必要。

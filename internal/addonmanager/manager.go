@@ -278,7 +278,7 @@ func validateManifest(manifestPath string) (Manifest, string, error) {
 	legacyCapabilities := reflect.DeepEqual(manifest.Capabilities, []string{"stat.adjust:en", "stat.adjust:hp"})
 	configuredCapabilities := reflect.DeepEqual(manifest.Capabilities, []string{"stats.read", "stats.adjust"})
 	if manifest.ProtocolVersion == registration.RuntimeVersion {
-		if configjson.Decode(data, &manifest) != nil || configjson.Require(data, "addonId", "version", "protocolVersion", "os", "arch", "executable", "sha256", "actions", "capabilities") != nil || !configuredCapabilities || len(manifest.Actions) == 0 || len(manifest.Actions) > 64 {
+		if configjson.Decode(data, &manifest) != nil || configjson.Require(data, "addonId", "version", "protocolVersion", "os", "arch", "executable", "sha256", "actions", "capabilities") != nil || !validTypedCapabilities(manifest.Capabilities) || len(manifest.Actions) == 0 || len(manifest.Actions) > 64 {
 			return Manifest{}, "", errors.New("invalid typed manifest")
 		}
 		if err := validateDependencies(manifest); err != nil {
@@ -311,4 +311,25 @@ func validateManifest(manifestPath string) (Manifest, string, error) {
 		return Manifest{}, "", errors.New("binary checksum mismatch")
 	}
 	return manifest, executable, nil
+}
+
+// A package may request only known, distinct capability names. The host still
+// has to grant them, and registration verifies the action-level uses.
+func validTypedCapabilities(caps []string) bool {
+	if len(caps) == 0 || len(caps) > 6 {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, cap := range caps {
+		switch cap {
+		case "stats.read", "stats.adjust", "collections.read", "collections.move", "collections.create", "collections.consume", "collections.update":
+		default:
+			return false
+		}
+		if seen[cap] {
+			return false
+		}
+		seen[cap] = true
+	}
+	return (!seen["stats.adjust"] || seen["stats.read"]) && (!(seen["collections.move"] || seen["collections.create"] || seen["collections.consume"] || seen["collections.update"]) || seen["collections.read"])
 }

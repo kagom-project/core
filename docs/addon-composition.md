@@ -33,3 +33,5 @@ An item catalog, currencies, recipes, equipment slots and world/theme choices be
 ## Status
 
 The first independent foundation is Currency's transfer action. The legacy definition still requires transitional energy/health metadata even for other addons; the synthetic fixture uses dummy energy/health and does not impose game combat rules on Currency. Removing that compatibility debt and implementing typed Inventory and richer effects are separate work. The personal game and production saves are not part of this change.
+
+The [item collection model](item-collections.md) alpha includes owner-only read, move, create, consume and attribute update effects in SQLite schema 8; cross-owner exchange and migrations of existing models remain pending. Progression independently implements bounded level advancement from authoritative lifetime XP; reward triggers are still pending.

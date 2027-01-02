@@ -33,6 +33,7 @@ var identifier = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,127}$`)
 
 func cloneDefinition(d Definition) Definition {
 	d.Runtime = cloneRuntime(d.Runtime)
+	d.ItemCollections = d.ItemCollections.clone()
 	if d.DevAttackProfiles != nil {
 		profiles := *d.DevAttackProfiles
 		d.DevAttackProfiles = &profiles

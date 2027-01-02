@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"strconv"
 )
 
@@ -159,6 +160,10 @@ func (s *SQLiteStore) SaveDraft(ctx context.Context, expectedVersion uint64, exp
 func validatePublishedState(current, candidate Definition, actors map[string]Actor, profiles map[string]actorProfile) error {
 	if err := candidate.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", ErrDefinition, err)
+	}
+	// Item model migrations are explicit; changing an existing catalog or template is not supported in this slice.
+	if !reflect.DeepEqual(current.ItemCollections, candidate.ItemCollections) {
+		return ErrDefinition
 	}
 	before, after := current.EffectiveActorModel(), candidate.EffectiveActorModel()
 	// Combat role bindings remain fixed for the two development UI actors.

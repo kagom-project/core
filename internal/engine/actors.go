@@ -213,6 +213,9 @@ func (s *SQLiteStore) createActorInTransaction(t *sqliteTx, id, typeID, expected
 	if _, err = t.tx.ExecContext(ctx, "INSERT INTO actor_profiles VALUES(?,?,?)", id, typeID, d.Revision); err != nil {
 		return err
 	}
+	if err = t.createItemCollections(*d, id, typeID); err != nil {
+		return err
+	}
 	if err = t.bumpCollection(typeID); err != nil {
 		return err
 	}
