@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -28,17 +29,25 @@ import (
 )
 
 var errRegistration = errors.New("addon registration failed")
+var addonIDPattern = regexp.MustCompile("^[a-z][a-z0-9-]{0,63}$")
+var actionIDPattern = regexp.MustCompile("^[a-z][a-z0-9_.-]{0,127}$")
+
+type Dependency struct {
+	AddonID string `json:"addonId"`
+	Version string `json:"version"`
+}
 
 type Manifest struct {
-	AddonID         string   `json:"addonId"`
-	Version         string   `json:"version"`
-	ProtocolVersion string   `json:"protocolVersion"`
-	OS              string   `json:"os"`
-	Arch            string   `json:"arch"`
-	Executable      string   `json:"executable"`
-	SHA256          string   `json:"sha256"`
-	Actions         []string `json:"actions"`
-	Capabilities    []string `json:"capabilities"`
+	AddonID         string       `json:"addonId"`
+	Version         string       `json:"version"`
+	ProtocolVersion string       `json:"protocolVersion"`
+	OS              string       `json:"os"`
+	Arch            string       `json:"arch"`
+	Executable      string       `json:"executable"`
+	SHA256          string       `json:"sha256"`
+	Actions         []string     `json:"actions"`
+	Capabilities    []string     `json:"capabilities"`
+	Requires        []Dependency `json:"requires,omitempty"`
 }
 
 type Manager struct {
@@ -65,6 +74,9 @@ func StartWithPolicy(ctx context.Context, manifestPath string, policy execution.
 	manifest, executable, err := validateManifest(manifestPath)
 	if err != nil {
 		return nil, err
+	}
+	if len(manifest.Requires) != 0 {
+		return nil, errors.New("addon dependencies require set activation")
 	}
 	return startValidated(ctx, manifest, executable, policy)
 }
@@ -260,18 +272,28 @@ func validateManifest(manifestPath string) (Manifest, string, error) {
 	if err = json.Unmarshal(data, &manifest); err != nil {
 		return Manifest{}, "", err
 	}
-	if manifest.AddonID != "combat" || manifest.Version == "" || (manifest.ProtocolVersion != "1" && manifest.ProtocolVersion != registration.RuntimeVersion) || manifest.OS != runtime.GOOS || manifest.Arch != runtime.GOARCH {
+	if !addonIDPattern.MatchString(manifest.AddonID) || manifest.Version == "" || len(manifest.Version) > 128 || (manifest.ProtocolVersion != "1" && manifest.ProtocolVersion != registration.RuntimeVersion) || manifest.OS != runtime.GOOS || manifest.Arch != runtime.GOARCH {
 		return Manifest{}, "", errors.New("incompatible manifest identity/protocol/OS/arch")
 	}
 	legacyCapabilities := reflect.DeepEqual(manifest.Capabilities, []string{"stat.adjust:en", "stat.adjust:hp"})
 	configuredCapabilities := reflect.DeepEqual(manifest.Capabilities, []string{"stats.read", "stats.adjust"})
 	if manifest.ProtocolVersion == registration.RuntimeVersion {
-		if configjson.Decode(data, &manifest) != nil || configjson.Require(data, "addonId", "version", "protocolVersion", "os", "arch", "executable", "sha256", "actions", "capabilities") != nil || !configuredCapabilities {
+		if configjson.Decode(data, &manifest) != nil || configjson.Require(data, "addonId", "version", "protocolVersion", "os", "arch", "executable", "sha256", "actions", "capabilities") != nil || !configuredCapabilities || len(manifest.Actions) == 0 || len(manifest.Actions) > 64 {
 			return Manifest{}, "", errors.New("invalid typed manifest")
 		}
-	}
-	if !reflect.DeepEqual(manifest.Actions, []string{"combat.attack"}) || !(legacyCapabilities || configuredCapabilities) {
-		return Manifest{}, "", errors.New("unsupported action/capabilities")
+		if err := validateDependencies(manifest); err != nil {
+			return Manifest{}, "", err
+		}
+		seen := map[string]bool{}
+		prefix := manifest.AddonID + "."
+		for _, action := range manifest.Actions {
+			if !actionIDPattern.MatchString(action) || !strings.HasPrefix(action, prefix) || len(action) == len(prefix) || seen[action] {
+				return Manifest{}, "", errors.New("invalid typed action namespace")
+			}
+			seen[action] = true
+		}
+	} else if len(manifest.Requires) != 0 || manifest.AddonID != "combat" || !reflect.DeepEqual(manifest.Actions, []string{"combat.attack"}) || !(legacyCapabilities || configuredCapabilities) {
+		return Manifest{}, "", errors.New("unsupported legacy action/capabilities")
 	}
 	if filepath.Base(manifest.Executable) != manifest.Executable || manifest.Executable == "." || manifest.Executable == ".." || manifest.Executable == "" || strings.ContainsAny(manifest.Executable, "/\\:") {
 		return Manifest{}, "", errors.New("executable must be a package-local filename")

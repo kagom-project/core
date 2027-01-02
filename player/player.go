@@ -5,13 +5,11 @@ package player
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sync"
 
-	"github.com/kagom-project/addons-sdk/registration"
 	"github.com/kagom-project/core/internal/addonmanager"
 	"github.com/kagom-project/core/internal/engine"
 	"github.com/kagom-project/core/internal/execution"
@@ -57,30 +55,53 @@ var (
 	ErrTargetUnavailable = engine.ErrTargetUnavailable
 )
 
-// Game owns a single configured Core and its independent addon process.
+// Game owns a configured Core and its independent addon processes.
 // Close after draining all host requests. Do not open concurrently on the same
 // data directory: startup fences earlier request-processing instances.
 type Game struct {
 	game     *engine.SQLiteStore
 	ids      *identity.Store
-	addon    *addonmanager.Manager
+	addons   []*addonmanager.Manager
 	platform *engine.Platform
 	once     sync.Once
 	closeErr error
 }
 
-// Open validates the definition and starts an admitted protocol-v2 addon with
-// explicitly granted capabilities. No legacy untyped mutation API is exposed.
-func Open(ctx context.Context, config Config) (_ *Game, err error) {
-	if config.DataDir == "" || config.Definition == nil || config.ManifestPath == "" {
+// AddonConfig binds a trusted manifest to the capabilities explicitly
+// granted to that individual addon by the host.
+type AddonConfig struct {
+	ManifestPath        string
+	GrantedCapabilities []string
+}
+
+// Open validates the definition and starts one typed addon. For games that
+// select several independent addons, use OpenSet.
+func Open(ctx context.Context, config Config) (*Game, error) {
+	return OpenSet(ctx, config.DataDir, config.Definition, []AddonConfig{{ManifestPath: config.ManifestPath, GrantedCapabilities: config.GrantedCapabilities}})
+}
+
+// OpenSet opens one Core with an explicitly selected set of typed addons.
+// Dependencies are exact versions, checked before any process starts; no
+// dependency is automatically installed or granted permission. This slice
+// supports routing separate actions, not nested addon calls or dynamic
+// enable/disable orchestration.
+func OpenSet(ctx context.Context, dataDir string, source io.Reader, addons []AddonConfig) (_ *Game, err error) {
+	if dataDir == "" || source == nil || len(addons) == 0 {
 		return nil, ErrInvalid
 	}
-	definition, err := engine.LoadDefinition(config.Definition)
+	definition, err := engine.LoadDefinition(source)
 	if err != nil {
 		return nil, err
 	}
 	if definition.Runtime == nil {
 		return nil, ErrInvalid
+	}
+	entries := make([]addonmanager.SetEntry, 0, len(addons))
+	for _, a := range addons {
+		if a.ManifestPath == "" {
+			return nil, ErrInvalid
+		}
+		entries = append(entries, addonmanager.SetEntry{ManifestPath: a.ManifestPath, Policy: execution.Policy{Enabled: true, Granted: append([]string(nil), a.GrantedCapabilities...)}})
 	}
 	g := &Game{}
 	defer func() {
@@ -88,21 +109,14 @@ func Open(ctx context.Context, config Config) (_ *Game, err error) {
 			_ = g.Close()
 		}
 	}()
-	g.addon, err = addonmanager.StartWithPolicy(ctx, config.ManifestPath, execution.Policy{
-		Enabled: true, Granted: append([]string(nil), config.GrantedCapabilities...),
-	})
+	g.addons, err = addonmanager.StartSet(ctx, entries)
 	if err != nil {
 		return nil, err
 	}
-	if g.addon.Manifest.ProtocolVersion != registration.RuntimeVersion {
-		return nil, fmt.Errorf("player API requires typed addon protocol")
-	}
-	if err = os.MkdirAll(config.DataDir, 0700); err != nil {
+	if err = os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, err
 	}
-	gamePath, opsPath := filepath.Join(config.DataDir, "game.db"), filepath.Join(config.DataDir, "operations.db")
-	// Reject aliases before opening either store; identity metadata must never
-	// be rolled back alongside game state.
+	gamePath, opsPath := filepath.Join(dataDir, "game.db"), filepath.Join(dataDir, "operations.db")
 	for _, path := range []string{gamePath, opsPath} {
 		info, e := os.Lstat(path)
 		if e == nil && !info.Mode().IsRegular() {
@@ -125,7 +139,11 @@ func Open(ctx context.Context, config Config) (_ *Game, err error) {
 	if err != nil {
 		return nil, err
 	}
-	g.platform, err = engine.NewPlatform(ctx, g.game, g.ids, g.addon, g.addon.Description)
+	bindings := make([]engine.RuntimeBinding, 0, len(g.addons))
+	for _, m := range g.addons {
+		bindings = append(bindings, engine.RuntimeBinding{Runtime: m, Description: m.Description})
+	}
+	g.platform, err = engine.NewPlatformSet(ctx, g.game, g.ids, bindings)
 	if err != nil {
 		return nil, err
 	}
@@ -134,8 +152,8 @@ func Open(ctx context.Context, config Config) (_ *Game, err error) {
 
 func (g *Game) Close() error {
 	g.once.Do(func() {
-		if g.addon != nil {
-			g.addon.Close()
+		for i := len(g.addons) - 1; i >= 0; i-- {
+			g.addons[i].Close()
 		}
 		if g.ids != nil {
 			g.closeErr = errors.Join(g.closeErr, g.ids.Close())

@@ -25,7 +25,7 @@ type Platform struct {
 	store    *SQLiteStore
 	identity *identity.Store
 	requests *Requests
-	runtime  ManagedRuntime
+	runtimes map[string]ManagedRuntime
 	actions  map[string]*registration.Action
 }
 type PublicResult struct {
@@ -40,15 +40,41 @@ type PublicActor struct {
 
 var ErrTargetUnavailable = errors.New("target unavailable")
 
+// RuntimeBinding pairs a registered addon with its own execution context.
+type RuntimeBinding struct {
+	Runtime     ManagedRuntime
+	Description *pb.DescribeResponse
+}
+
 func NewPlatform(ctx context.Context, store *SQLiteStore, ids *identity.Store, runtime ManagedRuntime, description *pb.DescribeResponse) (*Platform, error) {
-	if store == nil || ids == nil || runtime == nil || description == nil {
+	return NewPlatformSet(ctx, store, ids, []RuntimeBinding{{Runtime: runtime, Description: description}})
+}
+func NewPlatformSet(ctx context.Context, store *SQLiteStore, ids *identity.Store, bindings []RuntimeBinding) (*Platform, error) {
+	if store == nil || ids == nil || len(bindings) == 0 || len(bindings) > 64 {
 		return nil, ErrInvalid
 	}
-	actions, err := registration.Compile(description.AddonId, description.ActionIds, description.RequestedCapabilities, description.Actions)
-	if err != nil {
-		return nil, err
+	actions := map[string]*registration.Action{}
+	runtimes := map[string]ManagedRuntime{}
+	addons := map[string]bool{}
+	for _, binding := range bindings {
+		d := binding.Description
+		if binding.Runtime == nil || d == nil || addons[d.AddonId] {
+			return nil, ErrInvalid
+		}
+		addons[d.AddonId] = true
+		registered, err := registration.Compile(d.AddonId, d.ActionIds, d.RequestedCapabilities, d.Actions)
+		if err != nil {
+			return nil, err
+		}
+		for id, a := range registered {
+			if actions[id] != nil {
+				return nil, ErrInvalid
+			}
+			actions[id] = a
+			runtimes[id] = binding.Runtime
+		}
 	}
-	if err = store.transact(ctx, func(state stateTx) error {
+	if err := store.transact(ctx, func(state stateTx) error {
 		d, err := state.(*sqliteTx).activeDefinition()
 		if err != nil {
 			return err
@@ -64,7 +90,7 @@ func NewPlatform(ctx context.Context, store *SQLiteStore, ids *identity.Store, r
 	if err != nil {
 		return nil, err
 	}
-	return &Platform{store: store, identity: ids, requests: requests, runtime: runtime, actions: actions}, nil
+	return &Platform{store: store, identity: ids, requests: requests, runtimes: runtimes, actions: actions}, nil
 }
 func validateRuntimeActions(d Definition, actions map[string]*registration.Action) error {
 	if d.Runtime == nil {
@@ -479,12 +505,16 @@ func (p *Platform) Execute(ctx context.Context, token string, input PlayerInput,
 		return result, err
 	}
 	request := &pb.ExecuteActionRequest{RequestId: claim.ExecutionID, ActionId: input.ActionID, ActorId: input.ActorID, ParametersJson: claim.Parameters, GameDefinitionVersion: definition.Revision, RulesJson: append([]byte(nil), config.Rules...)}
-	attempt, err := p.runtime.OpenExecution(rpcCtx, execution.Spec{Request: request, ConfigID: config.ConfigID, Stats: config.StatBindings, Initial: snapshots, Read: read, Authorize: authorize})
+	runtime := p.runtimes[input.ActionID]
+	if runtime == nil {
+		return RequestView{}, ErrInvalid
+	}
+	attempt, err := runtime.OpenExecution(rpcCtx, execution.Spec{Request: request, ConfigID: config.ConfigID, Stats: config.StatBindings, Initial: snapshots, Read: read, Authorize: authorize})
 	if err != nil {
 		return RequestView{}, executionError(err)
 	}
 	defer attempt.Close()
-	response, rpcErr := p.runtime.ExecuteAction(rpcCtx, attempt.Request())
+	response, rpcErr := runtime.ExecuteAction(rpcCtx, attempt.Request())
 	if closeErr := attempt.CloseReads(); closeErr != nil {
 		return RequestView{}, executionError(closeErr)
 	}

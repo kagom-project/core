@@ -8,7 +8,7 @@ Authoritative Go runtime for browser-game state, identity, persistence, and inde
 
 ## Repository layout
 
-- `player`: experimental server-side Go embedding API (single typed addon).
+- `player`: experimental server-side Go embedding API (typed addon set).
 - `internal/engine`: actor state, request idempotency, effect validation, SQLite and publication.
 - `internal/addonmanager`, `internal/execution`: isolated addon admission, runtime and fencing.
 - `internal/identity`, `internal/passkey`, `internal/outbox`: identity and delivery components.
@@ -28,11 +28,11 @@ go build ./cmd/...
 
 ## Embed Core in a game
 
-Import `github.com/kagom-project/core/player` from a separate Go module and pin a reviewed version. On Linux, use `player.Open` with a dedicated data directory, a game definition reader, a verified protocol-v2 addon manifest and explicit host-granted capabilities. The host owns HTTP/UI and must verify identity-provider proofs before calling `CompleteVerifiedLogin`; do not expose that method directly to clients. The engine owns actor creation, visibility, request replay, action validation and commits. Use `State` to obtain the active revision and recovery epoch, then `CreateActor`, `Targets`, `Execute` and `Lookup` with authenticated session tokens. Drain requests before calling `Close`. Run only one Core instance per data directory; keep operational and game databases separate when restoring backups. This alpha API supports one typed addon and the existing transitional definition, not arbitrary untrusted plugins or a production HTTP authentication implementation.
+Import `github.com/kagom-project/core/player` from a separate Go module and pin a reviewed version. On Linux, use `player.Open` with a dedicated data directory, a game definition reader, a verified protocol-v2 addon manifest and explicit host-granted capabilities. The host owns HTTP/UI and must verify identity-provider proofs before calling `CompleteVerifiedLogin`; do not expose that method directly to clients. The engine owns actor creation, visibility, request replay, action validation and commits. Use `State` to obtain the active revision and recovery epoch, then `CreateActor`, `Targets`, `Execute` and `Lookup` with authenticated session tokens. Drain requests before calling `Close`. Run only one Core instance per data directory; keep operational and game databases separate when restoring backups. This alpha API supports explicitly selected typed addons through `OpenSet` and the existing transitional definition, not arbitrary untrusted plugins or a production HTTP authentication implementation. See [addon composition](docs/addon-composition.md).
 
 ## Scope and compatibility
 
-Core depends on the SDK, not on official addon Go packages. The current Definition and command-line demonstration still contain transitional combat compatibility. The private game, its browser views, artwork and maintenance UI are deliberately excluded. The experimental player embedding API is available; a clean generic definition model, multi-addon orchestration and Studio are subsequent work; this is not a complete standalone player server.
+Core depends on the SDK, not on official addon Go packages. The current Definition and command-line demonstration still contain transitional combat compatibility. The private game, its browser views, artwork and maintenance UI are deliberately excluded. The experimental player embedding API is available; a clean generic definition model, dynamic addon orchestration and Studio are subsequent work; this is not a complete standalone player server.
 
 Pre-release development; the public source does not imply a license grant. A project license has not yet been selected.
 
