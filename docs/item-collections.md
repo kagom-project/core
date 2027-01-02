@@ -1,47 +1,27 @@
-# Item collection foundation (experimental)
+# Item collection foundation (experimental alpha)
 
 [日本語](item-collections.ja.md)
 
-## Ownership boundary
+The game publishes catalog types, actor eligibility, collection identifiers, initial contents and capacities. Core alone owns durable identity, authorization, versions and atomic commits. Independent Inventory, Equipment, Shop, Crafting and Upgrade addons return typed effects; their domain rules do not belong in Core.
 
-The game publishes item types (stackable or unique), collection identifiers, actor eligibility, initial items and capacities. Core owns durable collection and instance identity, typed values, ownership, versions, authorization and commit. Official Inventory owns move/discard/transfer rules and UI declarations. Equipment (slots), Storage (deposit/withdraw), Shop (price), Upgrade (level/rules) and Crafting (recipes) are independent addons; their game-specific policy does not belong in Core.
+## Supported owner-only model
 
-Collections are scoped by actor ID and collection ID. A stack stores a positive quantity per catalog type (one aggregate entry per type and collection in the first slice). Unique items have immutable globally unique instance IDs and a catalog type; two items of the same type remain distinct. Empty collections still have versions. Capacity limits distinct entries, not visual bag slots. Amounts are bounded by the SDK safe integer range. Core rejects unknown types, duplicate instances, bad quantities and stale versions. It does not interpret swords, recipes or equipment bonuses.
+A game opts in through itemCollections: types describe stackable or unique items and actorCollections describes named collection templates per actor type. Public actor policies explicitly list ownerCollections. A stack is one positive quantity per type/collection; unique items have immutable globally unique Core-generated IDs, even when several share a type. Collection capacities count entries. Empty collections still have versions. Amounts use canonical decimal strings and the SDK's safe integer bound.
 
-## Implemented review slice
+Use the Core player API with SDK v0.1.0-alpha.2. An action declares resolved collectionBindings and separate collections.read, collections.move, collections.create, collections.consume and collections.update scopes. The authenticated source and published definition determine actual actor/collection IDs. Only the owner's scoped collection can be read through core.collection.get (actorBinding and collectionSlot). Other owners' collection data is never projected by public Get or Targets; owner Get/State includes only ownerCollections.
 
-internal/collections has a pure order-independent move-batch validator, directional read/move scopes, capacity/ownership/identity checks and versions. It conserves counts and instance IDs, does not permit using an incoming item as an outgoing debit in the same plan, and updates each changed collection version once. It does not mint, consume, rename or edit item metadata. Trusted actor/collection binding is supplied by the caller.
+- MoveItem uses type or exact instance ID, positive quantity and directional scope.
+- CreateItem uses catalog type and quantity; unique quantity is one and only Core allocates IDs.
+- ConsumeItem references a stack or an exact owned instance.
+- AdjustInstanceAttribute targets an original, unmoved, unconsumed instance. A unique type can define up to 16 bounded integer attributes (min, max, initial). The game publishes itemUpdateAttributes (type to attribute IDs) and maxAttributeDelta (total absolute change bound).
+- The game publishes itemEffectTypes (at most 64 known types) and maxItemQuantity (separate plan bounds for creation and consumption).
 
-The SQLite adapter installs tables only on explicitly supplied transactions, bootstraps only an empty ledger, and applies moves within the caller's transaction with a savepoint. Tests exercise persistence, rollback together with synthetic companion stat state, stale writes, and an injected SQL failure. No migration is hooked up to the active Core schema yet. Its complete-ledger loader is for validation experiments, not the final bounded read path. It is not exposed to addons or players.
+Core rechecks item and actor versions, revision, identity and runtime fencing, even for rejected results. It validates scope, quantities, allowlists, final capacities, immutable identities and original balances. Incoming/created items cannot fund outgoing moves or consumes in the same plan. All stat/item effects, request result and outbox commit in one SQLite transaction; invalid plans roll back. Request replay returns the same committed result, not another mutation.
 
-## Next wire and execution slice (proposal, not yet supported)
+## Persistence and compatibility
 
-- Add backward-compatible protobuf fields without changing existing wire numbers: collection slots, collection read scopes, directional collection move scopes, resolved collection bindings, collection snapshot and MoveItem operation. Keep stack quantity and existing decimal-string JSON conventions. Unique items use stable instance IDs and quantity one.
-- Require separately negotiated collections.read and collections.move (and later separately granted create/consume/update). Existing stats-only addons must continue to work unchanged. Do not use the current collection_dependency boolean as a permission grant; it denotes actor collection query dependency behavior.
-- Resolve collection slots against the published game definition and authenticated actor bindings, never against raw request keys. Initially owner-only moves; cross-actor transfers need an explicit host policy. Client inputs may identify a valid item/instance and requested quantity; may not supply versions, scopes, effects or a trusted snapshot.
-- Expose a bounded typed read returning only the authorized collection and its version. Missing/empty state and reading the same scope twice must preserve dependency semantics. Recheck relevant collection and actor versions, definition revision, session/ownership and runtime fencing under the existing Core commit transaction.
-- Atomically apply a mixed plan of stat adjustments and item mutations with request idempotency and outbox writes. Any invalid operation rolls back the entire plan. Add explicit migrations and publication compatibility checks, a filtered owner view, and real process/restart/replay tests before calling Inventory runnable.
-- Use Core-owned instance-ID allocation on future item creation. Metadata updates (upgrade levels or variant state), consumption and grants are separate typed operations with distinct capabilities, bounds, and explicit server-authorized triggers. They cannot be simulated with arbitrary stat names or raw JSON writes.
+New opted-in games use SQLite schema 8. Instance history prevents reuse of consumed identities; attributes stay with instances through movement and are removed on consumption. Earlier experimental schema 6/7 is upgraded to 8 using explicitly versioned migration; stat-only configured games remain on schema 5. A mismatched published item model is rejected rather than resetting saves. Changing a game's existing item model requires a separate data migration plan.
 
-## Dependency order
+## Remaining boundaries
 
-1. Inventory: scoped movement, item identity and durable storage.
-2. Storage and Equipment: collection rules; Equipment also needs instance/slot constraints and bonuses.
-3. Shop, Upgrade, Crafting: mixed item and currency plans; explicit consume/create/update operations.
-4. Exploration and event rewards: authorized triggers, then add selected feature dependencies.
-
-Currency and Progression operate on scoped stats independently of item collections. Progression can calculate levels but does not grant XP. Combat remains independent unless a game's explicit composition chooses equipment or progression effects. No production data or private game content is involved.
-
-## Owner-only runtime slice
-
-The Core player embedding API now connects the item model to the additive SDK review revision. A configured game opts into item state with itemCollections (types: kind/maxStack; actorCollections: collection templates by actor type), and declares collectionBindings on a registered action. Owner-visible collections are explicitly listed in ownerCollections. New configured item games create schema version 6 and initialize collections and random Core-generated instance IDs atomically with actors. Existing stat-only configured games stay on schema 5; a mismatch or any published change to an existing item model is rejected instead of migrating or resetting saves.
-
-The collections.read and collections.move grants are separately negotiated. The scoped core.collection.get query accepts actorBinding and collectionSlot only, returns a versioned snapshot with authoritative entry/stack limits, and does not expose other owners. The query uses only the authenticated actor's item rows. Player Get/State return only explicitly owner-visible collections; Targets and public Get omit them. Core commit checks item read dependencies even on rejections, fences process/revision/identity, and commits authorized item moves, stat adjustments, request result and outbox in one SQLite transaction. The mixed plan test rejects foreign, overdraw and unread moves without changing the accompanying stat.
-
-This supersedes the unconnected scope above for the owner-only player path. Cross-owner exchanges, dynamic catalog migrations, item create/consume/update, reward triggers and no-code presentation declarations remain pending. The stat-only legacy CLI/HTTP path is unchanged.
-
-## Scoped creation and consumption
-
-The additive wire contract now supports collections.create and collections.consume as separate capabilities, scoped to resolved owner collections. The game publishes itemEffectTypes (at most 64 known catalog types) and maxItemQuantity (positive canonical decimal string, bounded per plan independently for creation and consumption). Core returns only permitted type descriptors and authoritative limits with the scoped snapshot. CreateItem requests a catalog type and quantity, never a unique ID; for a unique item quantity is one and only Core allocates the ID. ConsumeItem references a stack type or the exact owned instance. A received or created item cannot fund an outgoing effect in the same plan. Core checks original available quantity, type, directional/operation grant, allowlist, versions and final capacity.
-
-Schema 7 reserves every allocated instance identity in an immutable history table, including consumed identities; schema 6 upgrades by recording existing instances (consumption was not available in schema 6). New opted-in games start at 7; legacy stat-only games stay on 5. Creation/consumption, move and stat effects use the same request transaction, with rollback on any invalid effect. Item metadata updates, upgrades, crafting recipe rules and dynamic published model changes remain pending. Shop is an independent addon that maps game prices to these authorized effects; Core has no price or shop-specific rules.
+Cross-owner exchange, dynamic catalog migration, reward triggers, automatic XP awards, equipment combat modifiers and no-code presentation declarations remain separate future work. Currency and Progression are independent typed stat addons, and Progression calculates level from existing XP, not XP rewards. Combat remains independent. The legacy CLI/HTTP stat path is unchanged. This is an alpha integration boundary, not a production authentication or migration policy.
